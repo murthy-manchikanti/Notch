@@ -7,6 +7,7 @@ final class NotchState: ObservableObject {
     @Published var theme = NotchTheme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .blue {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") }
     }
+    let reminders = RemindersActivity()
     let timeline = PlaybackTimeline()
     let volume = SystemVolume()
     var skipTrack: ((TrackSkip) -> Void)?
@@ -18,6 +19,9 @@ final class NotchState: ObservableObject {
     var pinned = false
     @Published var hoverToOpen = UserDefaults.standard.bool(forKey: "hoverToOpen") {
         didSet { hoverWork?.cancel(); UserDefaults.standard.set(hoverToOpen, forKey: "hoverToOpen") }
+    }
+    @Published var opensPlaybackPillOnDotClick = UserDefaults.standard.bool(forKey: "opensPlaybackPillOnDotClick") {
+        didSet { UserDefaults.standard.set(opensPlaybackPillOnDotClick, forKey: "opensPlaybackPillOnDotClick") }
     }
     @Published var printActivity: PrintActivity?
     @Published var printSide: PrintIndicatorSide?
@@ -45,6 +49,10 @@ final class NotchState: ObservableObject {
     @Published var menuReadSucceeded = false
     @Published var menuAccessStatus = "Checking Accessibility and menu read…"
     @Published var expanded = false
+    @Published var showsPlaybackPill = false
+    var panelWidth: CGFloat { expanded ? (showsPlaybackPill ? 350 : 420) : compactWidth }
+    let playbackPillGap: CGFloat = 16
+    var playbackPillTop: CGFloat { notchHeight + playbackPillGap }
     @Published var playbackStatus = "Checking system Now Playing…"
     @Published var playback: NowPlayingTrack?
     @Published var notchWidth: CGFloat = 190
@@ -54,7 +62,7 @@ final class NotchState: ObservableObject {
     @Published var crowded = true
     var dotOnRight: Bool { connection != nil || crowded }
     var showsDetachedDot: Bool {
-        !showsPrintActivity && !mergesIndicatorsIntoNotch && (connection != nil || playback != nil) &&
+        !showsPrintActivity && !mergesIndicatorsIntoNotch && (connection != nil || playback != nil || (reminders.dueCount ?? 0) > 0) &&
         !(showingAirPodsNotice && airPods != nil) && !expanded &&
         MenuSpacePolicy.canShowDetachedDot(onRight: dotOnRight, rightFree: rightMenuFree)
     }
@@ -94,16 +102,26 @@ final class OverlayHost: NSHostingView<NotchView> {
             if dx * dx + dy * dy <= pow(state.indicatorDiameter / 2, 2) { return super.hitTest(point) }
         }
         guard state.expanded || state.hasCollapsedNotch else { return nil }
-        let width: CGFloat = state.expanded ? 420 : state.compactWidth
-        let height = state.notchHeight + (state.expanded ? 480 : 0)
-        guard topDistance >= 0, topDistance <= height,
-              abs(local.x - bounds.midX) <= width / 2 else { return nil }
+        let distanceFromCenter = abs(local.x - bounds.midX)
+        if state.showsPlaybackPill {
+            let hitsNotch = topDistance >= 0 && topDistance <= state.notchHeight &&
+                distanceFromCenter <= state.notchWidth / 2
+            let hitsPill = topDistance >= state.playbackPillTop && topDistance <= state.playbackPillTop + 150 &&
+                distanceFromCenter <= state.panelWidth / 2
+            guard hitsNotch || hitsPill else { return nil }
+        } else {
+            let height = state.notchHeight + (state.expanded ? 480 : 0)
+            guard topDistance >= 0, topDistance <= height,
+                  distanceFromCenter <= state.panelWidth / 2 else { return nil }
+        }
         return super.hitTest(point)
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let state = NotchState()
+    private var reminders: RemindersActivity { state.reminders }
+    private var remindersTimer: Timer?
     var panel: NotchPanel!
     var status: NSStatusItem!
     var timer: Timer?
@@ -131,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         panel.hasShadow = false
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        let host = OverlayHost(rootView: NotchView(state: state))
+        let host = OverlayHost(rootView: NotchView(state: state, reminders: reminders))
         host.state = state
         panel.contentView = host
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -149,7 +167,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu.addItem(themeItem)
         menu.addItem(withTitle: "Open on Hover", action: #selector(toggleHover), keyEquivalent: "")
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
-        menu.addItem(withTitle: "Copy Accessibility Diagnostics", action: #selector(copyAccessibilityDiagnostics), keyEquivalent: "")
         menu.addItem(withTitle: "Show / Hide Notch", action: #selector(toggleVisible), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
@@ -163,6 +180,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in self?.refresh() }
         printTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refreshPrintActivity() }
         refreshPrintActivity()
+        remindersTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { await self?.reminders.refresh() }
+        }
+        Task { await reminders.refresh() }
         bridge = NowPlayingMonitor { [weak self] playback in
             guard let self else { return }
             self.state.playback = playback
@@ -357,11 +378,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
     @objc private func showSettings() {
         if settingsWindow == nil {
-            let content = AccessibilitySettingsView(state: state) { [weak self] in
-                self?.requestPermission()
-            }
+            let content = NotchSettingsView(
+                state: state,
+                reminders: reminders,
+                openAccessibilitySettings: { [weak self] in self?.requestPermission() },
+                copyAccessibilityDiagnostics: { [weak self] in self?.copyAccessibilityDiagnostics() }
+            )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 480),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -377,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc func copyAccessibilityDiagnostics() {
+    private func copyAccessibilityDiagnostics() {
         let report = """
         Notch Accessibility diagnostics
         App: \(Bundle.main.bundleURL.path)
@@ -399,7 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func toggleVisible() {
         if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
     }
-    func applicationWillTerminate(_ notification: Notification) { timer?.invalidate(); printTimer?.invalidate(); bridge?.stop(); state.timeline.stop(); state.volume.stop(); systemStatus.stop(); airPodsMonitor.stop(); airPodsNoticeExpiry?.cancel() }
+    func applicationWillTerminate(_ notification: Notification) { timer?.invalidate(); printTimer?.invalidate(); remindersTimer?.invalidate(); bridge?.stop(); state.timeline.stop(); state.volume.stop(); systemStatus.stop(); airPodsMonitor.stop(); airPodsNoticeExpiry?.cancel() }
     @objc func quit() { NSApp.terminate(nil) }
 
     func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -630,9 +654,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
 }
 
-struct AccessibilitySettingsView: View {
+struct NotchSettingsView: View {
     @ObservedObject var state: NotchState
+    @ObservedObject var reminders: RemindersActivity
     let openAccessibilitySettings: () -> Void
+    let copyAccessibilityDiagnostics: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -646,9 +672,43 @@ struct AccessibilitySettingsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if !state.trusted {
-                Button("Open Accessibility Settings…", action: openAccessibilitySettings)
+            Text(state.menuPlacementStatus)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if !state.trusted {
+                    Button("Open Accessibility Settings…", action: openAccessibilitySettings)
+                }
+                Button("Copy Accessibility Diagnostics", action: copyAccessibilityDiagnostics)
             }
+            Divider()
+            Text("AirPods").font(.headline)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let pods = state.airPods {
+                        Label(pods.name, systemImage: pods.symbol)
+                        Text(pods.details).foregroundStyle(.secondary)
+                    } else {
+                        Text(state.airPodsMessage).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button {
+                    state.refreshAirPods?()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("Refresh AirPods battery")
+                .help("Refresh AirPods battery")
+            }
+            Divider()
+            Toggle("Show Reminders activity", isOn: $reminders.enabled)
+            Text(reminders.enabled ? reminders.message : "Show incomplete reminders due today or overdue.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Divider()
+            Toggle("Open playback pill when clicking a dot", isOn: $state.opensPlaybackPillOnDotClick)
         }
         .padding(24)
         .frame(width: 440, alignment: .leading)
@@ -658,6 +718,7 @@ struct AccessibilitySettingsView: View {
 
 struct NotchView: View {
     @ObservedObject var state: NotchState
+    @ObservedObject var reminders: RemindersActivity
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
     var body: some View {
@@ -665,27 +726,27 @@ struct NotchView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     Color.clear.frame(width: state.notchWidth, height: state.notchHeight)
+                        .background {
+                            if state.showsPlaybackPill && state.rendersNotch {
+                                UnevenNotch().fill(.black)
+                            }
+                        }
                         .contentShape(Rectangle()).onTapGesture(perform: toggleMusic)
                 }
-                if state.expanded {
+                if state.expanded && state.showsPlaybackPill {
+                    playbackPill
+                        .frame(maxWidth: .infinity)
+                        .background(.black, in: RoundedRectangle(cornerRadius: 24))
+                        .padding(.top, state.playbackPillGap)
+                        .transition(reduceMotion ? .opacity : .offset(y: -state.playbackPillGap).combined(with: .opacity))
+                } else if state.expanded {
                     if let playback = state.playback {
                         HStack(spacing: 14) {
                             artwork(playback).frame(width: 44, height: 44)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(playback.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                                 Text(playback.artist).font(.system(size: 11)).foregroundStyle(.gray).lineLimit(1)
-                                HStack(spacing: 14) {
-                                    Button { state.skipTrack?(.previous) } label: {
-                                        Image(systemName: "backward.end.fill").frame(width: 24, height: 22).contentShape(Rectangle())
-                                    }.accessibilityLabel("Previous track").help("Previous track")
-                                    Button { state.togglePlayback?() } label: {
-                                        Image(systemName: playback.playing ? "pause.fill" : "play.fill").frame(width: 24, height: 22).contentShape(Rectangle())
-                                    }.accessibilityLabel(playback.playing ? "Pause playback" : "Resume playback")
-                                        .help(playback.playing ? "Pause playback" : "Resume playback")
-                                    Button { state.skipTrack?(.next) } label: {
-                                        Image(systemName: "forward.end.fill").frame(width: 24, height: 22).contentShape(Rectangle())
-                                    }.accessibilityLabel("Next track").help("Next track")
-                                }.buttonStyle(.plain).foregroundStyle(state.accent).disabled(state.skippingTrack || state.changingPlayback)
+                                transportControls(playing: playback.playing)
                             }
                             Spacer(minLength: 4)
                             MusicSpectrum(tint: state.theme.nsColor, playing: playback.playing, reduceMotion: reduceMotion)
@@ -704,6 +765,14 @@ struct NotchView: View {
                     StackedMusicSliders(timeline: state.timeline, volume: state.volume, accent: state.accent)
                         .padding(.horizontal, 18).padding(.bottom, 14)
                     VStack(alignment: .leading, spacing: 10) {
+                        if let count = reminders.dueCount, count > 0 {
+                            Button(action: RemindersActivity.openApp) {
+                                Label(count == 1 ? "1 reminder due" : "\(count) reminders due", systemImage: "checklist")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(state.accent)
+                            .help("Open Reminders")
+                        }
                         if let activity = state.printActivity {
                             HStack {
                                 Label(activity.label, systemImage: "printer.fill")
@@ -726,19 +795,6 @@ struct NotchView: View {
                             Spacer()
                         }
                         Label(state.audioOutput, systemImage: "speaker.wave.2").foregroundStyle(.gray).lineLimit(1)
-                        HStack(spacing: 8) {
-                            if let pods = state.airPods {
-                                Label(pods.name, systemImage: pods.symbol).lineLimit(1)
-                                Spacer()
-                                Text(pods.details).font(.system(size: 10)).foregroundStyle(.gray)
-                            } else {
-                                Text(state.airPodsMessage).font(.system(size: 10)).foregroundStyle(.gray)
-                                Spacer()
-                            }
-                            Button { state.refreshAirPods?() } label: { Image(systemName: "arrow.clockwise") }
-                                .buttonStyle(.plain).help("Refresh AirPods battery")
-                        }
-                        Text(state.menuPlacementStatus).font(.system(size: 10)).foregroundStyle(.gray).lineLimit(2)
                         ThemeSwatches(selection: $state.theme)
                         Divider().overlay(.white.opacity(0.12))
                         HStack {
@@ -749,11 +805,13 @@ struct NotchView: View {
                     }.font(.system(size: 11)).padding(.horizontal, 18).padding(.bottom, 16)
                 }
             }
-            .frame(width: state.expanded ? 420 : state.compactWidth)
+            .frame(width: state.panelWidth)
             // The screen's exclusion rectangle isn't a trace of the camera's curved edge.
             // Leave it transparent when collapsed, exposing the real hardware outline.
             .background {
-                UnevenNotch().fill(state.expanded || state.rendersNotch ? Color.black : Color.clear)
+                if !state.showsPlaybackPill {
+                    UnevenNotch().fill(state.expanded || state.rendersNotch ? Color.black : Color.clear)
+                }
             }
             .tint(state.accent)
             .accentColor(state.accent)
@@ -781,26 +839,29 @@ struct NotchView: View {
             }
             ForEach(state.airPodsDots) { dot in
                 if let pods = state.airPods {
-                    Button(action: toggleMusic) {
+                    Button(action: clickDot) {
                         AirPodsDotView(pods: pods, battery: dot.isBattery, accent: state.accent)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(dot.isBattery ? "\(pods.name) battery: \(pods.percent.map { "\($0) percent" } ?? "unavailable")" : pods.name)
                     .help("\(pods.name) · \(pods.details)")
-                    .onHover(perform: handleHover)
+                    .onHover(perform: handleDotHover)
                     .scaleEffect(state.indicatorDiameter / 22)
                     .offset(x: (state.notchWidth / 2 + 19) * (dot.onLeft ? -1 : 1), y: (state.notchHeight - 22) / 2)
                     .transition(.opacity.combined(with: .scale(scale: 0.7)))
                 }
             }
             if state.showsDetachedDot {
-                Button(action: toggleMusic) {
+                Button(action: clickDot) {
                     Group {
                         if let event = state.connection {
                             Image(systemName: event.symbol).font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(event.connected ? .green : .orange)
                         } else if let playback = state.playback {
                             artwork(playback).frame(width: 12, height: 12).clipShape(Circle())
+                        } else {
+                            Image(systemName: "checklist").font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(state.accent)
                         }
                     }.frame(width: 22, height: 22)
                         .background(.black, in: Circle())
@@ -808,9 +869,9 @@ struct NotchView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(state.connection?.title ?? "Show now playing")
-                .help(state.connection?.title ?? "Show now playing")
-                .onHover(perform: handleHover)
+                .accessibilityLabel(detachedDotLabel)
+                .help(detachedDotLabel)
+                .onHover(perform: handleDotHover)
                 .scaleEffect(state.indicatorDiameter / 22)
                 .offset(x: state.dotCenterX, y: (state.notchHeight - 22) / 2)
                 .transition(.opacity.combined(with: .scale(scale: 0.7)))
@@ -821,15 +882,90 @@ struct NotchView: View {
         .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: state.airPodsDots)
     }
 
+    private var playbackPill: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                if let playback = state.playback {
+                    artwork(playback).frame(width: 38, height: 38)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(playback.title).font(.headline).lineLimit(1)
+                        Text(playback.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    MusicSpectrum(tint: state.theme.nsColor, playing: playback.playing, reduceMotion: reduceMotion)
+                        .frame(width: 24, height: 18)
+                } else {
+                    Text(state.playbackStatus).font(.callout)
+                    Spacer()
+                }
+                Button(action: closeMenu) {
+                    Image(systemName: "xmark").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close playback pill")
+            }
+            if let playback = state.playback {
+                PlaybackPillTimeline(timeline: state.timeline, accent: state.accent)
+                transportControls(playing: playback.playing)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+
+    private func transportControls(playing: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button { state.skipTrack?(.previous) } label: {
+                Image(systemName: "backward.fill")
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("Previous track").help("Previous track")
+            Button { state.togglePlayback?() } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel(playing ? "Pause playback" : "Resume playback")
+                .help(playing ? "Pause playback" : "Resume playback")
+            Button { state.skipTrack?(.next) } label: {
+                Image(systemName: "forward.fill")
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("Next track").help("Next track")
+        }
+        .font(.system(size: 17, weight: .semibold))
+        .buttonStyle(.plain)
+        .foregroundStyle(state.accent)
+        .disabled(state.skippingTrack || state.changingPlayback)
+
+    }
+
+    private func clickDot() {
+        guard state.opensPlaybackPillOnDotClick else {
+            toggleMusic()
+            return
+        }
+        state.hoverWork?.cancel()
+        state.pinned = true
+        setExpanded(true, asPlaybackPill: true)
+    }
+
+    private func handleDotHover(_ inside: Bool) {
+        if !state.opensPlaybackPillOnDotClick { handleHover(inside) }
+    }
+
     func closeMenu() { state.hoverWork?.cancel(); state.pinned = false; setExpanded(false) }
 
-    func setExpanded(_ value: Bool) {
-        withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85)) { state.expanded = value }
+    func setExpanded(_ value: Bool, asPlaybackPill: Bool = false) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85)) {
+            state.showsPlaybackPill = value && asPlaybackPill
+            state.expanded = value
+        }
     }
 
     func handleHover(_ inside: Bool) {
         state.hoverWork?.cancel()
-        guard state.hoverToOpen else { return }
+        guard state.hoverToOpen, !state.showsPlaybackPill else { return }
         let work = DispatchWorkItem {
             if inside { setExpanded(true) }
             else if !state.pinned { setExpanded(false) }
@@ -842,6 +978,11 @@ struct NotchView: View {
         state.hoverWork?.cancel()
         if state.expanded && !state.pinned { state.pinned = true }
         else { state.pinned = !state.expanded; setExpanded(!state.expanded) }
+    }
+
+    private var detachedDotLabel: String {
+        if let event = state.connection { return event.title }
+        return state.playback == nil ? "Show reminders due" : "Show now playing"
     }
 
     func artwork(_ playback: NowPlayingTrack) -> some View {
