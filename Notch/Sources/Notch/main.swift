@@ -36,6 +36,7 @@ final class NotchState: ObservableObject {
     var refreshAirPods: (() -> Void)?
     var airPodsDots: [AirPodsDot] { showsPrintActivity || !showingAirPodsNotice || airPods == nil || expanded || mergesIndicatorsIntoNotch ? [] : AirPodsLayout.dots(leftFree: !crowded, rightFree: rightMenuFree) }
     @Published var battery: BatteryStatus?
+    @Published var teamsAudio = TeamsAudioActivity()
     @Published var audioOutput = "Audio output unavailable"
     @Published var connection: ConnectionEvent?
     @Published var appName = "Notch"
@@ -46,6 +47,7 @@ final class NotchState: ObservableObject {
     @Published var menus: [MenuEntry] = []
     @Published var menuPlacementStatus = "Checking app-menu space…"
     @Published var trusted = false
+    @Published var resettingPermissions = false
     @Published var menuReadSucceeded = false
     @Published var menuAccessStatus = "Checking Accessibility and menu read…"
     @Published var expanded = false
@@ -60,9 +62,10 @@ final class NotchState: ObservableObject {
     @Published var indicatorDiameter: CGFloat = 22
     @Published var compactWidth: CGFloat = 190
     @Published var crowded = true
-    var dotOnRight: Bool { connection != nil || crowded }
+    var showsTeamsDot: Bool { teamsAudio.isActive && !crowded }
+    var dotOnRight: Bool { !showsTeamsDot && (connection != nil || crowded) }
     var showsDetachedDot: Bool {
-        !showsPrintActivity && !mergesIndicatorsIntoNotch && (connection != nil || playback != nil || (reminders.dueCount ?? 0) > 0) &&
+        !showsPrintActivity && !mergesIndicatorsIntoNotch && (showsTeamsDot || connection != nil || playback != nil || (reminders.dueCount ?? 0) > 0) &&
         !(showingAirPodsNotice && airPods != nil) && !expanded &&
         MenuSpacePolicy.canShowDetachedDot(onRight: dotOnRight, rightFree: rightMenuFree)
     }
@@ -220,6 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let self else { return }
             self.state.battery = snapshot.battery
             self.state.audioOutput = snapshot.audioName
+            if self.state.teamsAudio != snapshot.teamsAudio { self.state.teamsAudio = snapshot.teamsAudio }
             self.airPodsMonitor.outputChanged(snapshot.audioName)
             self.connectionQueue.append(contentsOf: events)
             self.advanceConnection()
@@ -382,10 +386,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 state: state,
                 reminders: reminders,
                 openAccessibilitySettings: { [weak self] in self?.requestPermission() },
-                copyAccessibilityDiagnostics: { [weak self] in self?.copyAccessibilityDiagnostics() }
+                copyAccessibilityDiagnostics: { [weak self] in self?.copyAccessibilityDiagnostics() },
+                resetPermissions: { [weak self] in self?.resetPermissions() }
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 480),
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 430),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -399,6 +404,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         refresh()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func resetPermissions() {
+        guard !state.resettingPermissions, let bundleID = Bundle.main.bundleIdentifier else { return }
+
+        let confirmation = NSAlert()
+        confirmation.messageText = "Reset Notch’s permissions?"
+        confirmation.informativeText = "macOS will forget permission choices for Notch, including Accessibility and Reminders. Your Notch preferences will stay saved."
+        confirmation.addButton(withTitle: "Reset Permissions").hasDestructiveAction = true
+        confirmation.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        confirmation.buttons[0].keyEquivalent = ""
+        guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+
+        state.resettingPermissions = true
+        Task {
+            defer { state.resettingPermissions = false }
+            let reset = await Task.detached(priority: .utility) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                process.arguments = ["reset", "All", bundleID]
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    return process.terminationStatus == 0
+                } catch {
+                    return false
+                }
+            }.value
+
+            let result = NSAlert()
+            if reset {
+                refresh()
+                await reminders.refresh()
+                result.messageText = "Notch’s permissions were reset"
+                result.informativeText = "Quit and reopen Notch before granting access again. To request Reminders access, turn Show Reminders activity off and back on."
+            } else {
+                result.messageText = "Couldn’t reset Notch’s permissions"
+                result.informativeText = "You can review Notch’s access in System Settings → Privacy & Security."
+            }
+            result.addButton(withTitle: "OK")
+            result.runModal()
+        }
     }
 
     private func copyAccessibilityDiagnostics() {
@@ -659,6 +708,7 @@ struct NotchSettingsView: View {
     @ObservedObject var reminders: RemindersActivity
     let openAccessibilitySettings: () -> Void
     let copyAccessibilityDiagnostics: () -> Void
+    let resetPermissions: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -683,32 +733,15 @@ struct NotchSettingsView: View {
                 Button("Copy Accessibility Diagnostics", action: copyAccessibilityDiagnostics)
             }
             Divider()
-            Text("AirPods").font(.headline)
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let pods = state.airPods {
-                        Label(pods.name, systemImage: pods.symbol)
-                        Text(pods.details).foregroundStyle(.secondary)
-                    } else {
-                        Text(state.airPodsMessage).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                Button {
-                    state.refreshAirPods?()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .accessibilityLabel("Refresh AirPods battery")
-                .help("Refresh AirPods battery")
-            }
-            Divider()
             Toggle("Show Reminders activity", isOn: $reminders.enabled)
             Text(reminders.enabled ? reminders.message : "Show incomplete reminders due today or overdue.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Divider()
             Toggle("Open playback pill when clicking a dot", isOn: $state.opensPlaybackPillOnDotClick)
+            Divider()
+            Button("Reset App Permissions…", action: resetPermissions)
+                .disabled(state.resettingPermissions)
         }
         .padding(24)
         .frame(width: 440, alignment: .leading)
@@ -740,7 +773,9 @@ struct NotchView: View {
                         .padding(.top, state.playbackPillGap)
                         .transition(reduceMotion ? .opacity : .offset(y: -state.playbackPillGap).combined(with: .opacity))
                 } else if state.expanded {
-                    if let playback = state.playback {
+                    if state.teamsAudio.isActive {
+                        teamsAudioLabel.padding(.horizontal, 18).padding(.vertical, 14)
+                    } else if let playback = state.playback {
                         HStack(spacing: 14) {
                             artwork(playback).frame(width: 44, height: 44)
                             VStack(alignment: .leading, spacing: 5) {
@@ -762,7 +797,8 @@ struct NotchView: View {
                             Text(state.playbackStatus).font(.system(size: 11)).foregroundStyle(.gray)
                         }.padding(18)
                     }
-                    StackedMusicSliders(timeline: state.timeline, volume: state.volume, accent: state.accent)
+                    StackedMusicSliders(timeline: state.timeline, volume: state.volume, accent: state.accent,
+                                        trackAvailable: !state.teamsAudio.isActive)
                         .padding(.horizontal, 18).padding(.bottom, 14)
                     VStack(alignment: .leading, spacing: 10) {
                         if let count = reminders.dueCount, count > 0 {
@@ -795,6 +831,24 @@ struct NotchView: View {
                             Spacer()
                         }
                         Label(state.audioOutput, systemImage: "speaker.wave.2").foregroundStyle(.gray).lineLimit(1)
+                        HStack(spacing: 8) {
+                            if let pods = state.airPods {
+                                Label(pods.name, systemImage: pods.symbol).lineLimit(1)
+                                Spacer()
+                                Text(pods.details).foregroundStyle(.gray)
+                            } else {
+                                Text(state.airPodsMessage).foregroundStyle(.gray)
+                                Spacer()
+                            }
+                            Button {
+                                state.refreshAirPods?()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Refresh AirPods battery")
+                            .help("Refresh AirPods battery")
+                        }
                         ThemeSwatches(selection: $state.theme)
                         Divider().overlay(.white.opacity(0.12))
                         HStack {
@@ -840,21 +894,23 @@ struct NotchView: View {
             ForEach(state.airPodsDots) { dot in
                 if let pods = state.airPods {
                     Button(action: clickDot) {
-                        AirPodsDotView(pods: pods, battery: dot.isBattery, accent: state.accent)
+                        AirPodsDotView(pods: pods, battery: dot.isBattery, accent: state.accent, diameter: state.indicatorDiameter)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(dot.isBattery ? "\(pods.name) battery: \(pods.percent.map { "\($0) percent" } ?? "unavailable")" : pods.name)
                     .help("\(pods.name) · \(pods.details)")
                     .onHover(perform: handleDotHover)
-                    .scaleEffect(state.indicatorDiameter / 22)
-                    .offset(x: (state.notchWidth / 2 + 19) * (dot.onLeft ? -1 : 1), y: (state.notchHeight - 22) / 2)
+                    .offset(x: (state.notchWidth / 2 + 19) * (dot.onLeft ? -1 : 1),
+                            y: (state.notchHeight - state.indicatorDiameter) / 2)
                     .transition(.opacity.combined(with: .scale(scale: 0.7)))
                 }
             }
             if state.showsDetachedDot {
                 Button(action: clickDot) {
                     Group {
-                        if let event = state.connection {
+                        if state.showsTeamsDot {
+                            teamsIcon(size: 15, microphoneBadge: true)
+                        } else if let event = state.connection {
                             Image(systemName: event.symbol).font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(event.connected ? .green : .orange)
                         } else if let playback = state.playback {
@@ -885,7 +941,9 @@ struct NotchView: View {
     private var playbackPill: some View {
         VStack(spacing: 8) {
             HStack(spacing: 10) {
-                if let playback = state.playback {
+                if state.teamsAudio.isActive {
+                    teamsAudioLabel
+                } else if let playback = state.playback {
                     artwork(playback).frame(width: 38, height: 38)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(playback.title).font(.headline).lineLimit(1)
@@ -904,7 +962,12 @@ struct NotchView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close playback pill")
             }
-            if let playback = state.playback {
+            if state.teamsAudio.isActive {
+                ThemedSlider(value: .constant(0), range: 0...1, color: state.accent,
+                             label: "Track position", onEditingChanged: { _ in })
+                    .frame(height: 18)
+                    .disabled(true)
+            } else if let playback = state.playback {
                 PlaybackPillTimeline(timeline: state.timeline, accent: state.accent)
                 transportControls(playing: playback.playing)
             }
@@ -980,7 +1043,46 @@ struct NotchView: View {
         else { state.pinned = !state.expanded; setExpanded(!state.expanded) }
     }
 
+    private var teamsAudioLabel: some View {
+        HStack(spacing: 10) {
+            teamsIcon(size: 28, microphoneBadge: false)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Microsoft Teams").font(.headline)
+                Text(state.teamsAudio.detail).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if state.teamsAudio.microphoneActive {
+                Image(systemName: "mic.fill").foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func teamsIcon(size: CGFloat, microphoneBadge: Bool) -> some View {
+        Group {
+            if let app = TeamsAudioActivity.bundleIdentifiers.lazy.compactMap({
+                NSRunningApplication.runningApplications(withBundleIdentifier: $0).first
+            }).first, let icon = app.icon {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: "person.2.fill").font(.system(size: size * 0.7))
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) {
+            if microphoneBadge && state.teamsAudio.microphoneActive {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(.orange)
+                    .padding(1)
+                    .background(.black, in: Circle())
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
     private var detachedDotLabel: String {
+        if state.showsTeamsDot { return "Microsoft Teams · " + state.teamsAudio.detail }
         if let event = state.connection { return event.title }
         return state.playback == nil ? "Show reminders due" : "Show now playing"
     }
@@ -1002,6 +1104,7 @@ struct AirPodsDotView: View {
     let pods: AirPodsStatus
     let battery: Bool
     let accent: Color
+    let diameter: CGFloat
     var body: some View {
         ZStack {
             Circle().fill(.black)
@@ -1011,14 +1114,20 @@ struct AirPodsDotView: View {
                     Circle().trim(from: 0, to: CGFloat(percent) / 100)
                         .stroke(accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90)).padding(2)
-                    Text("\(percent)").font(.system(size: 8, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(.white)
+                    Text("\(percent)")
+                        .font(.system(size: max(1, min(10, (diameter * 0.46).rounded(.down))), weight: .bold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 2)
                 } else {
                     Text("–").font(.system(size: 10)).foregroundStyle(.gray)
                 }
             } else {
-                Image(systemName: pods.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                Image(systemName: pods.symbol).font(.system(size: diameter * 12 / 22, weight: .semibold)).foregroundStyle(.white)
             }
-        }.frame(width: 22, height: 22).contentShape(Circle())
+        }.frame(width: diameter, height: diameter).contentShape(Circle())
     }
 }
 

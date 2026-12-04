@@ -102,6 +102,8 @@ final class AirPodsMonitor {
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var querying = false
+    private var outputRefreshPending = false
+    private var batteryRetry: DispatchWorkItem?
     private var active = false
     private var generation = UUID()
     private var outputName = ""
@@ -119,10 +121,16 @@ final class AirPodsMonitor {
     func outputChanged(_ name: String) {
         guard name != outputName else { return }
         outputName = name
+        if querying {
+            outputRefreshPending = true
+            return
+        }
         refresh()
     }
     func refresh() {
         guard active, !querying else { return }
+        batteryRetry?.cancel()
+        batteryRetry = nil
         querying = true
         let token = generation
         queue.async { [weak self] in
@@ -146,13 +154,24 @@ final class AirPodsMonitor {
             DispatchQueue.main.async {
                 guard let self, self.generation == token, self.active else { return }
                 self.querying = false
+                if self.outputRefreshPending {
+                    self.outputRefreshPending = false
+                    self.refresh()
+                    return
+                }
                 guard let result else {
                     self.update?(self.previous, "AirPods data unavailable · Refresh to retry", false)
                     return
                 }
                 let selected = result.first { $0.name.localizedCaseInsensitiveCompare(self.outputName) == .orderedSame } ?? result.first
+                let needsBatteryRetry = selected.map { $0.identity != self.previous?.identity && $0.percent == nil } ?? false
                 self.previous = selected
                 self.update?(selected, selected == nil ? "No connected AirPods reported" : "Battery supplied by macOS", true)
+                if needsBatteryRetry {
+                    let retry = DispatchWorkItem { [weak self] in self?.refresh() }
+                    self.batteryRetry = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
+                }
             }
         }
     }
@@ -160,6 +179,9 @@ final class AirPodsMonitor {
         active = false
         generation = UUID()
         querying = false
+        outputRefreshPending = false
+        batteryRetry?.cancel()
+        batteryRetry = nil
         timer?.invalidate(); timer = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil

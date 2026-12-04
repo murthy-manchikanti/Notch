@@ -31,8 +31,58 @@ struct ConnectionEvent: Equatable {
     }
 }
 
+struct TeamsAudioActivity: Equatable {
+    static let bundleIdentifiers = ["com.microsoft.teams2", "com.microsoft.teams"]
+
+    var outputActive = false
+    var microphoneActive = false
+    var isActive: Bool { outputActive || microphoneActive }
+    var detail: String {
+        if outputActive && microphoneActive { return "Audio active · Microphone in use" }
+        return microphoneActive ? "Microphone in use" : "Audio active"
+    }
+
+    static func read() -> Self {
+        var activity = Self()
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size >= MemoryLayout<AudioObjectID>.stride else { return activity }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.stride)
+        let result = processes.withUnsafeMutableBufferPointer {
+            guard let baseAddress = $0.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return AudioObjectGetPropertyData(system, &address, 0, nil, &size, baseAddress)
+        }
+        guard result == noErr else { return activity }
+
+        for process in processes where process != kAudioObjectUnknown {
+            address.mSelector = kAudioProcessPropertyBundleID
+            var bundleID: Unmanaged<CFString>?
+            var bundleSize = UInt32(MemoryLayout.size(ofValue: bundleID))
+            guard AudioObjectGetPropertyData(process, &address, 0, nil, &bundleSize, &bundleID) == noErr,
+                  let identifier = bundleID?.takeRetainedValue() as String?,
+                  bundleIdentifiers.contains(where: { identifier == $0 || identifier.hasPrefix($0 + ".") }) else { continue }
+            activity.outputActive = activity.outputActive || isRunning(process, selector: kAudioProcessPropertyIsRunningOutput)
+            activity.microphoneActive = activity.microphoneActive || isRunning(process, selector: kAudioProcessPropertyIsRunningInput)
+            if activity.outputActive && activity.microphoneActive { break }
+        }
+        return activity
+    }
+
+    private static func isRunning(_ process: AudioObjectID, selector: AudioObjectPropertySelector) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var active: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: active))
+        return AudioObjectGetPropertyData(process, &address, 0, nil, &size, &active) == noErr && active != 0
+    }
+}
+
 struct SystemSnapshot {
     var battery: BatteryStatus?
+    var teamsAudio = TeamsAudioActivity()
     var audioID: AudioDeviceID = 0
     var audioName = "Audio output unavailable"
     var displays: Set<String> = []
@@ -101,6 +151,7 @@ final class SystemStatusMonitor {
                 result.audioName = name.takeRetainedValue() as String
             }
         }
+        result.teamsAudio = TeamsAudioActivity.read()
         result.displays = Set(NSScreen.screens.filter { $0.safeAreaInsets.top == 0 }.map(\.localizedName))
         let keys: Set<URLResourceKey> = [.volumeIsInternalKey, .volumeIsLocalKey, .volumeNameKey]
         let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []
