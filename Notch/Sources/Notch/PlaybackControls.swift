@@ -206,6 +206,7 @@ struct StackedMusicSliders: View {
     @ObservedObject var timeline: PlaybackTimeline
     @ObservedObject var volume: SystemVolume
     let accent: Color
+    var trackAvailable = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -213,13 +214,13 @@ struct StackedMusicSliders: View {
                 HStack {
                     Label("Track", systemImage: "music.note")
                     Spacer()
-                    Text(timeline.canSeek ? "\(PlaybackTimeline.time(timeline.position)) / \(PlaybackTimeline.time(timeline.duration))" : "No timeline")
+                    Text(trackAvailable && timeline.canSeek ? "\(PlaybackTimeline.time(timeline.position)) / \(PlaybackTimeline.time(timeline.duration))" : "No timeline")
                         .monospacedDigit().foregroundStyle(.gray)
                 }
-                ThemedSlider(value: $timeline.position, range: 0...max(1, timeline.duration), color: accent, label: "Track position", onEditingChanged: timeline.scrub)
+                ThemedSlider(value: trackAvailable ? $timeline.position : .constant(0), range: 0...max(1, timeline.duration), color: accent, label: "Track position", onEditingChanged: timeline.scrub)
                     .frame(height: 18)
-                    .disabled(!timeline.canSeek).accessibilityLabel("Track position")
-                if !timeline.message.isEmpty { Text(timeline.message).foregroundStyle(.orange) }
+                    .disabled(!trackAvailable || !timeline.canSeek).accessibilityLabel("Track position")
+                if trackAvailable && !timeline.message.isEmpty { Text(timeline.message).foregroundStyle(.orange) }
             }
             VStack(spacing: 4) {
                 HStack {
