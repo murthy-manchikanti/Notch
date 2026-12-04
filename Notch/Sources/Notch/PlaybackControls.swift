@@ -235,3 +235,27 @@ struct StackedMusicSliders: View {
         }.font(.system(size: 10)).controlSize(.small).tint(accent).accentColor(accent)
     }
 }
+
+struct PlaybackPillTimeline: View {
+    @ObservedObject var timeline: PlaybackTimeline
+    let accent: Color
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Text(PlaybackTimeline.time(timeline.position))
+                ThemedSlider(value: $timeline.position, range: 0...max(1, timeline.duration),
+                             color: accent, label: "Track position", onEditingChanged: timeline.scrub)
+                    .frame(height: 18)
+                    .disabled(!timeline.canSeek)
+                Text("−" + PlaybackTimeline.time(max(0, timeline.duration - timeline.position)))
+            }
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            if !timeline.message.isEmpty {
+                Text(timeline.message).foregroundStyle(.orange)
+            }
+        }
+        .font(.system(size: 10))
+    }
+}
