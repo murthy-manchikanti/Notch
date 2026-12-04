@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var printTimer: Timer?
     private var readingPrintQueue = false
     private var checkingForUpdates = false
+    private var settingsWindow: NSWindow?
     private var targetScreen: NSScreen?
     private var targetScreenFrame: CGRect?
     var bridge: NowPlayingMonitor?
@@ -130,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         panel.hasShadow = false
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        let host = OverlayHost(rootView: NotchView(state: state, permission: requestPermission))
+        let host = OverlayHost(rootView: NotchView(state: state))
         host.state = state
         panel.contentView = host
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -147,7 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         themeItem.submenu = themeMenu
         menu.addItem(themeItem)
         menu.addItem(withTitle: "Open on Hover", action: #selector(toggleHover), keyEquivalent: "")
-        menu.addItem(withTitle: "Enable Accessibility…", action: #selector(requestPermission), keyEquivalent: "")
+        menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Copy Accessibility Diagnostics", action: #selector(copyAccessibilityDiagnostics), keyEquivalent: "")
         menu.addItem(withTitle: "Show / Hide Notch", action: #selector(toggleVisible), keyEquivalent: "")
         menu.addItem(.separator())
@@ -250,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Task { @MainActor in
             defer { checkingForUpdates = false }
             let alert = NSAlert()
-            var releasePage: URL?
+            var availableRelease: ReleaseUpdate?
             let installed = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
             do {
                 if let release = try await ReleaseUpdate.latest() {
@@ -260,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     if newer {
                         alert.messageText = "Notch \(release.version) is available"
                         alert.informativeText = "You’re running Notch \(installed)."
-                        releasePage = release.page
+                        availableRelease = release
                     } else {
                         alert.messageText = "Notch is up to date"
                         alert.informativeText = "You’re running Notch \(installed)."
@@ -272,14 +273,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 alert.messageText = "Couldn’t check for updates"
                 alert.informativeText = error.localizedDescription
             }
-            if let releasePage {
-                alert.addButton(withTitle: "Open Release")
-                alert.addButton(withTitle: "Later")
-                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasePage) }
+            NSApp.activate(ignoringOtherApps: true)
+            if let release = availableRelease {
+                if let asset = release.installer {
+                    alert.informativeText += " Notch will restart after installing the update."
+                    alert.addButton(withTitle: "Install")
+                    alert.addButton(withTitle: "Later")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        await installUpdate(release, asset: asset, installed: installed)
+                    }
+                } else {
+                    alert.informativeText += " This release has no verifiable installer for in-app updates."
+                    alert.addButton(withTitle: "Open Release")
+                    alert.addButton(withTitle: "Later")
+                    if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(release.page) }
+                }
             } else {
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
             }
+        }
+    }
+
+    @MainActor private func installUpdate(_ release: ReleaseUpdate, asset: ReleaseUpdate.Asset, installed: String) async {
+        let progress = NSAlert()
+        progress.messageText = "Installing Notch \(release.version)…"
+        progress.informativeText = "Downloading and verifying the update."
+        let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+        spinner.style = .spinning
+        spinner.startAnimation(nil)
+        progress.accessoryView = spinner
+        progress.layout()
+        progress.buttons.forEach { $0.isHidden = true }
+        progress.window.styleMask.remove(.closable)
+        progress.window.center()
+        progress.window.makeKeyAndOrderFront(nil)
+        do {
+            try await UpdateInstaller.install(release, asset: asset, installed: installed)
+            progress.window.orderOut(nil)
+            NSApp.terminate(nil)
+        } catch {
+            progress.window.orderOut(nil)
+            let alert = NSAlert()
+            alert.messageText = "Couldn’t install the update"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "Open Release")
+            alert.addButton(withTitle: "OK")
+            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(release.page) }
         }
     }
 
@@ -315,6 +355,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         refresh()
     }
+    @objc private func showSettings() {
+        if settingsWindow == nil {
+            let content = AccessibilitySettingsView(state: state) { [weak self] in
+                self?.requestPermission()
+            }
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Notch Settings"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: content)
+            window.center()
+            settingsWindow = window
+        }
+        refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
     @objc func copyAccessibilityDiagnostics() {
         let report = """
         Notch Accessibility diagnostics
@@ -333,6 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
     }
+
     @objc func toggleVisible() {
         if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
     }
@@ -567,9 +630,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
 }
 
+struct AccessibilitySettingsView: View {
+    @ObservedObject var state: NotchState
+    let openAccessibilitySettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Accessibility").font(.title2.weight(.semibold))
+            Text("Allow Notch to read menu bar positions so it can place indicators beside your app’s menus.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Label(state.trusted ? "Access granted" : "Access required",
+                  systemImage: state.trusted ? "checkmark.circle.fill" : "exclamationmark.circle")
+            Text(state.menuAccessStatus)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !state.trusted {
+                Button("Open Accessibility Settings…", action: openAccessibilitySettings)
+            }
+        }
+        .padding(24)
+        .frame(width: 440, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
 struct NotchView: View {
     @ObservedObject var state: NotchState
-    let permission: () -> Void
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
     var body: some View {
@@ -650,11 +738,7 @@ struct NotchView: View {
                             Button { state.refreshAirPods?() } label: { Image(systemName: "arrow.clockwise") }
                                 .buttonStyle(.plain).help("Refresh AirPods battery")
                         }
-                        Text(state.menuAccessStatus).font(.system(size: 10)).foregroundStyle(.gray).lineLimit(2)
                         Text(state.menuPlacementStatus).font(.system(size: 10)).foregroundStyle(.gray).lineLimit(2)
-                        if !state.trusted && !state.menuReadSucceeded {
-                            Button("Check Accessibility access…", action: permission).buttonStyle(.plain).foregroundStyle(state.accent)
-                        }
                         ThemeSwatches(selection: $state.theme)
                         Divider().overlay(.white.opacity(0.12))
                         HStack {

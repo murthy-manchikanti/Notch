@@ -1,12 +1,42 @@
 import Foundation
 
-struct ReleaseUpdate: Decodable {
+nonisolated struct ReleaseUpdate: Decodable, Sendable {
+    struct Asset: Decodable, Sendable {
+        let name: String
+        let digest: String?
+        let downloadURL: URL
+
+        enum CodingKeys: String, CodingKey {
+            case name, digest
+            case downloadURL = "browser_download_url"
+        }
+
+        var sha256: String? {
+            guard let digest, digest.hasPrefix("sha256:") else { return nil }
+            let hash = digest.dropFirst("sha256:".count).lowercased()
+            guard hash.utf8.count == 64, hash.utf8.allSatisfy({ "0123456789abcdef".utf8.contains($0) }) else { return nil }
+            return hash
+        }
+    }
+
     let version: String
     let page: URL
+    let assets: [Asset]?
+
+    var installer: Asset? {
+        assets?.first { asset in
+            let url = asset.downloadURL
+            return asset.name.lowercased().hasSuffix(".dmg") &&
+                asset.sha256 != nil &&
+                url.scheme == "https" && url.host == "github.com" &&
+                url.path == "/murthy-manchikanti/Notch/releases/download/\(version)/\(asset.name)"
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case version = "tag_name"
         case page = "html_url"
+        case assets
     }
 
     static func latest() async throws -> ReleaseUpdate? {
