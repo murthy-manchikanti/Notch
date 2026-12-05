@@ -2,6 +2,22 @@
 
 A SwiftUI/AppKit menu-bar app with detached music artwork, native Now Playing controls, themed track/volume sliders, battery status, and temporary AirPods connection indicators.
 
+# How to open app
+1. Open the app, Drag into Applications
+2. Open the Notch app
+3. It says "App not verified" which is fine to say, because I do not have Apple Developer Account.
+4. To bypass it, go to Settings -> Privacy and Security and Scroll Down. There it says "Open anyway". Click on that
+5. Click on "Open Anyway" and enter password.
+6. To get the Dot and Pill effect, you have to turn on Accessibility.
+7. To do that, go to the Settings in the Menu Bar icon.
+8. It says to Allow Accessibility, click on that.
+9. It opens up settings with the app, toggle it to on.
+10. Close the 2 dialogue boxes (MacOS default system daemon accessibility blocker and the settings page)
+
+You should then be good to go!
+
+Pill Effects must be turned on along with the lyrics!
+
 ## Build
 
 Open `Notch.xcodeproj`, select the **Notch** scheme and **My Mac**, then build and run. The project builds and embeds MediaRemoteAdapter from Objective-C source. The app and adapter target macOS 14.6. Select your own development team for signing; no certificates or private keys are included.
