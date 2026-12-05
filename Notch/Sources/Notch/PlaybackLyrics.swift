@@ -196,6 +196,8 @@ struct PlaybackLyrics: View {
     @ObservedObject var timeline: PlaybackTimeline
     let accent: Color
     let mode: LyricsPlaybackMode
+    var viewportHeight = PlaybackLyrics.height
+    var lyricFontSize: CGFloat = 16
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lines: [LyricLine] = []
     @State private var plainLyrics: String?
@@ -242,7 +244,7 @@ struct PlaybackLyrics: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(height: Self.height)
+        .frame(height: viewportHeight)
         .onChange(of: track.duration) { _, _ in
             if let plainLyrics { showPlainLyrics(plainLyrics) }
         }
@@ -346,7 +348,7 @@ struct PlaybackLyrics: View {
                         let line = lines[index]
                         let end = line.end ?? (index + 1 < lines.count ? lines[index + 1].time : track.duration)
                         lyricText(line, active: index == active, end: end)
-                            .font(.system(size: 16, weight: index == active ? .bold : .semibold))
+                            .font(.system(size: lyricFontSize, weight: index == active ? .bold : .semibold))
                             .foregroundStyle(line.text.isEmpty ? Color.white : (index == active ? accent : .secondary))
                             .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
                             .accessibilityLabel(line.text.isEmpty ? "Instrumental break" : line.text)

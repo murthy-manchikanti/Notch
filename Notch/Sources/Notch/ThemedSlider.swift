@@ -18,6 +18,7 @@ struct ThemedSlider: NSViewRepresentable {
         slider.isVertical = false
         slider.controlSize = .small
         slider.isContinuous = true
+        slider.setAccessibilityLabel(label)
         slider.target = context.coordinator
         slider.action = #selector(Coordinator.changed(_:))
         slider.trackingChanged = { [weak coordinator = context.coordinator, weak slider] editing in
@@ -35,9 +36,14 @@ struct ThemedSlider: NSViewRepresentable {
         if slider.maxValue != range.upperBound { slider.maxValue = range.upperBound }
         if !slider.tracking, value.isFinite, slider.doubleValue != value { slider.doubleValue = value }
         if slider.isEnabled != isEnabled { slider.isEnabled = isEnabled }
-        slider.setAccessibilityLabel(label)
-        (slider.cell as? ThemeSliderCell)?.themeColor = NSColor(color)
-        slider.needsDisplay = true
+        if slider.accessibilityLabel() != label { slider.setAccessibilityLabel(label) }
+        if let cell = slider.cell as? ThemeSliderCell {
+            let themeColor = NSColor(color)
+            if cell.themeColor != themeColor {
+                cell.themeColor = themeColor
+                slider.needsDisplay = true
+            }
+        }
     }
     final class Coordinator: NSObject {
         var parent: ThemedSlider
@@ -55,6 +61,8 @@ struct ThemedSlider: NSViewRepresentable {
 final class ThemeSliderControl: NSSlider {
     var tracking = false
     var trackingChanged: ((Bool) -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         tracking = true

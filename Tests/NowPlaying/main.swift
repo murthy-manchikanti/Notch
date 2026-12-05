@@ -16,6 +16,13 @@ let artwork = NowPlayingDecoder.decode(try! JSONSerialization.data(withJSONObjec
 precondition(artwork != nil && artwork!.size.width <= 96 && artwork!.size.height <= 96)
 print("Passed 7 Now Playing decode/artwork checks")
 
+let desktopTrack = NowPlayingDecoder.decode(envelope, reusing: nil, reuseArtwork: false, artworkPixels: 384)!
+let compactTrack = desktopTrack.reducingArtwork(to: 96)!
+precondition(desktopTrack.artwork?.size.width == 256)
+precondition(compactTrack.artwork?.size.width == 96 && compactTrack.reducingArtwork(to: 96) == nil)
+precondition(compactTrack.id == desktopTrack.id && compactTrack.timestamp == desktopTrack.timestamp && compactTrack.playing == desktopTrack.playing)
+print("Passed desktop artwork downsize checks")
+
 for (width, height) in [(320, 180), (180, 320), (180, 180)] {
     let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
