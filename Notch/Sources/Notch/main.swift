@@ -3,17 +3,60 @@ import SwiftUI
 import Combine
 import ApplicationServices
 
+enum NotchActivity {
+    case playback, teams, printQueue, reminders, systemStatus
+    case airPods(AirPodsStatus)
+    case connection(ConnectionEvent)
+}
+
 final class NotchState: ObservableObject {
     @Published var theme = NotchTheme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .blue {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") }
     }
+    @Published var accentMode = AccentMode(rawValue: UserDefaults.standard.string(forKey: "accentMode") ?? "") ?? .preset {
+        didSet {
+            UserDefaults.standard.set(accentMode.rawValue, forKey: "accentMode")
+            updateArtworkAccent()
+        }
+    }
+    @Published private(set) var customAccent: NSColor = {
+        guard let channels = UserDefaults.standard.array(forKey: "customSRGBAccent") as? [Double],
+              channels.count == 3, channels.allSatisfy({ (0...1).contains($0) }) else { return NotchTheme.blue.nsColor }
+        return NSColor(srgbRed: channels[0], green: channels[1], blue: channels[2], alpha: 1)
+    }()
+    @Published private var artworkAccent: NSColor?
+    private weak var sampledArtwork: NSImage?
+
+    func selectPreset(_ preset: NotchTheme) {
+        theme = preset
+        accentMode = .preset
+    }
+
+    func setCustomAccent(_ color: Color) {
+        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return }
+        let components = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent].map { min(1, max(0, $0)) }
+        customAccent = NSColor(srgbRed: components[0], green: components[1], blue: components[2], alpha: 1)
+        UserDefaults.standard.set(components.map(Double.init), forKey: "customSRGBAccent")
+    }
+
+    private func updateArtworkAccent() {
+        guard accentMode == .artwork, let image = playback?.artwork else {
+            sampledArtwork = nil
+            if artworkAccent != nil { artworkAccent = nil }
+            return
+        }
+        guard sampledArtwork !== image else { return }
+        sampledArtwork = image
+        artworkAccent = ArtworkAccent.color(for: image)
+    }
+
     let reminders = RemindersActivity()
     let timeline = PlaybackTimeline()
     let volume = SystemVolume()
     var notchIsVisible = true
 
     func updatePlaybackPolling() {
-        if expanded && notchIsVisible {
+        if expanded && notchIsVisible && (!showsPlaybackPill || isMusicPill) {
             timeline.start()
         } else {
             timeline.stop()
@@ -37,14 +80,27 @@ final class NotchState: ObservableObject {
     @Published var opensPlaybackPillOnDotClick = UserDefaults.standard.bool(forKey: "opensPlaybackPillOnDotClick") {
         didSet { UserDefaults.standard.set(opensPlaybackPillOnDotClick, forKey: "opensPlaybackPillOnDotClick") }
     }
-    @Published var playbackPillLyricsEnabled = UserDefaults.standard.bool(forKey: "playbackPillLyricsEnabled") {
+    @Published var lyricsPlaybackMode = LyricsPlaybackMode(rawValue: UserDefaults.standard.string(forKey: "lyricsPlaybackMode") ?? "") ?? .letterWithDots {
+        didSet { UserDefaults.standard.set(lyricsPlaybackMode.rawValue, forKey: "lyricsPlaybackMode") }
+    }
+    @Published var playbackLyricsEnabled = UserDefaults.standard.bool(forKey: "playbackPillLyricsEnabled") {
         didSet {
-            UserDefaults.standard.set(playbackPillLyricsEnabled, forKey: "playbackPillLyricsEnabled")
-            if !playbackPillLyricsEnabled { showsPlaybackPillLyrics = false }
+            UserDefaults.standard.set(playbackLyricsEnabled, forKey: "playbackPillLyricsEnabled")
+            if showsPlaybackPill && !playbackLyricsEnabled { showsPlaybackLyrics = false }
         }
     }
-    @Published var showsPlaybackPillLyrics = false
-    var lyricsVisible: Bool { showsPlaybackPillLyrics && playback != nil && !teamsAudio.isActive }
+    @Published var hoverLyricsEnabled = UserDefaults.standard.bool(forKey: "hoverLyricsEnabled") {
+        didSet {
+            UserDefaults.standard.set(hoverLyricsEnabled, forKey: "hoverLyricsEnabled")
+            if !showsPlaybackPill && !hoverLyricsEnabled { showsPlaybackLyrics = false }
+        }
+    }
+    @Published var showsPlaybackLyrics = false
+    var lyricsVisible: Bool {
+        guard expanded, showsPlaybackLyrics, playback != nil else { return false }
+        return showsPlaybackPill ? isMusicPill && playbackLyricsEnabled : hoverLyricsEnabled && !teamsAudio.isActive
+    }
+    var panelDepth: CGFloat { 480 + (!showsPlaybackPill && lyricsVisible ? PlaybackLyrics.height + 14 : 0) }
     static let playbackPillDurationRange: ClosedRange<Double> = 1...30
     @Published var playbackPillDuration = NotchState.savedPlaybackPillDuration() {
         didSet { UserDefaults.standard.set(playbackPillDuration, forKey: "playbackPillDuration") }
@@ -83,20 +139,39 @@ final class NotchState: ObservableObject {
     @Published var menuAccessStatus = "Checking Accessibility and menu read…"
     @Published var expanded = false
     @Published var showsPlaybackPill = false
+    @Published var pillActivity: NotchActivity?
+    var isMusicPill: Bool {
+        if case .playback? = pillActivity { return true }
+        return false
+    }
     var panelWidth: CGFloat { expanded ? (showsPlaybackPill ? 350 : 420) : compactWidth }
     let playbackPillGap: CGFloat = 16
     var playbackPillTop: CGFloat { notchHeight + playbackPillGap }
     @Published var playbackStatus = "Checking system Now Playing…"
-    @Published var playback: NowPlayingTrack?
+    @Published var playback: NowPlayingTrack? {
+        didSet { updateArtworkAccent() }
+    }
     @Published var notchWidth: CGFloat = 190
     @Published var notchHeight: CGFloat = 32
     @Published var indicatorDiameter: CGFloat = 22
     @Published var compactWidth: CGFloat = 190
     @Published var crowded = true
-    var showsTeamsDot: Bool { teamsAudio.isActive && !crowded }
-    var dotOnRight: Bool { !showsTeamsDot && (connection != nil || crowded) }
+    @Published var showsIdleSystemDot = UserDefaults.standard.bool(forKey: "showsIdleSystemDot") {
+        didSet { UserDefaults.standard.set(showsIdleSystemDot, forKey: "showsIdleSystemDot") }
+    }
+    var detachedActivity: NotchActivity? {
+        if teamsAudio.isActive && !crowded { return .teams }
+        if let connection { return .connection(connection) }
+        if playback != nil { return .playback }
+        if (reminders.dueCount ?? 0) > 0 { return .reminders }
+        return showsIdleSystemDot ? .systemStatus : nil
+    }
+    var dotOnRight: Bool {
+        if case .connection? = detachedActivity { return true }
+        return crowded
+    }
     var showsDetachedDot: Bool {
-        !showsPrintActivity && !mergesIndicatorsIntoNotch && (showsTeamsDot || connection != nil || playback != nil || (reminders.dueCount ?? 0) > 0) &&
+        !showsPrintActivity && !mergesIndicatorsIntoNotch && detachedActivity != nil &&
         !(showingAirPodsNotice && airPods != nil) && !expanded &&
         MenuSpacePolicy.canShowDetachedDot(onRight: dotOnRight, rightFree: rightMenuFree)
     }
@@ -104,7 +179,14 @@ final class NotchState: ObservableObject {
         let distance = notchWidth / 2 + 8 + 11
         return dotOnRight ? distance : -distance
     }
-    var accent: Color { theme.color }
+    var accentNSColor: NSColor {
+        switch accentMode {
+        case .preset: return theme.nsColor
+        case .custom: return customAccent
+        case .artwork: return artworkAccent ?? theme.nsColor
+        }
+    }
+    var accent: Color { Color(nsColor: accentNSColor) }
 }
 
 final class NotchPanel: NSPanel {
@@ -144,7 +226,7 @@ final class OverlayHost: NSHostingView<NotchView> {
                 distanceFromCenter <= state.panelWidth / 2
             guard hitsNotch || hitsPill else { return nil }
         } else {
-            let height = state.notchHeight + (state.expanded ? 480 : 0)
+            let height = state.notchHeight + (state.expanded ? state.panelDepth : 0)
             guard topDistance >= 0, topDistance <= height,
                   distanceFromCenter <= state.panelWidth / 2 else { return nil }
         }
@@ -184,22 +266,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         panel.hasShadow = false
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        let host = OverlayHost(rootView: NotchView(state: state, reminders: reminders))
+        let host = OverlayHost(rootView: NotchView(
+            state: state,
+            reminders: reminders,
+            resizePanel: { [weak self] in self?.refresh() }
+        ))
         host.state = state
         panel.contentView = host
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName: "rectangle.topthird.inset.filled", accessibilityDescription: "Notch")
         let menu = NSMenu()
-        let themeItem = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
-        let themeMenu = NSMenu()
-        for theme in NotchTheme.allCases {
-            let item = NSMenuItem(title: theme.title, action: #selector(selectTheme(_:)), keyEquivalent: "")
-            item.representedObject = theme.rawValue
-            item.target = self
-            themeMenu.addItem(item)
-        }
-        themeItem.submenu = themeMenu
-        menu.addItem(themeItem)
         menu.addItem(withTitle: "Open on Hover", action: #selector(toggleHover), keyEquivalent: "")
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Show / Hide Notch", action: #selector(toggleVisible), keyEquivalent: "")
@@ -294,12 +370,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         panel.orderFrontRegardless()
     }
 
-    @objc func selectTheme(_ item: NSMenuItem) {
-        if let value = item.representedObject as? String, let theme = NotchTheme(rawValue: value) { state.theme = theme }
-    }
     @objc func toggleHover() { state.hoverToOpen.toggle() }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(selectTheme(_:)) { menuItem.state = menuItem.representedObject as? String == state.theme.rawValue ? .on : .off }
         if menuItem.action == #selector(toggleHover) { menuItem.state = state.hoverToOpen ? .on : .off }
         if menuItem.action == #selector(checkForUpdates) { return !checkingForUpdates }
         return true
@@ -406,26 +478,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         state.connection = ConnectionEvent(next.title, symbol: next.symbol, connected: next.connected)
     }
 
-    @objc func requestPermission() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        state.trusted = AXIsProcessTrustedWithOptions(options)
-        // The prompt is asynchronous; refresh again after returning from Settings.
-        if !state.trusted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+    private func openAccessibilitySettings() {
         refresh()
+        guard !state.trusted,
+              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else { return }
+        NSWorkspace.shared.open(url)
     }
     @objc private func showSettings() {
         if settingsWindow == nil {
             let content = NotchSettingsView(
                 state: state,
                 reminders: reminders,
-                openAccessibilitySettings: { [weak self] in self?.requestPermission() },
+                openAccessibilitySettings: { [weak self] in self?.openAccessibilitySettings() },
                 copyAccessibilityDiagnostics: { [weak self] in self?.copyAccessibilityDiagnostics() },
                 resetPermissions: { [weak self] in self?.resetPermissions() }
             )
+            let availableHeight = NSScreen.main?.visibleFrame.height ?? 810
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 550),
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: max(320, min(765, availableHeight - 35))),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -624,7 +694,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func refresh() {
         advanceConnection()
-        state.trusted = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        if state.trusted != trusted { state.trusted = trusted }
         let screens = NSScreen.screens
         let openScreen = state.expanded ? screens.first { $0.frame == targetScreenFrame } : nil
         guard let screen = openScreen ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
@@ -639,23 +710,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             state.rendersNotch = !hasPhysicalNotch
         }
         targetScreen = screen
-        state.hasPhysicalNotch = hasPhysicalNotch
+        if state.hasPhysicalNotch != hasPhysicalNotch { state.hasPhysicalNotch = hasPhysicalNotch }
         if hasPhysicalNotch && state.rendersNotch { state.rendersNotch = false }
         let left = screen.auxiliaryTopLeftArea
         let right = screen.auxiliaryTopRightArea
         let notchGap = left.flatMap { leftArea in right.map { (leftArea.maxX, $0.minX) } }
         let physicalWidth = notchGap.map { $0.1 - $0.0 } ?? (state.hasPhysicalNotch ? 190 : 120)
-        state.notchWidth = physicalWidth > 0 ? physicalWidth : 190
-        state.notchHeight = MenuSpacePolicy.indicatorRowHeight(
+        let notchWidth = physicalWidth > 0 ? physicalWidth : 190
+        if state.notchWidth != notchWidth { state.notchWidth = notchWidth }
+        let notchHeight = MenuSpacePolicy.indicatorRowHeight(
             safeAreaTop: screen.safeAreaInsets.top,
             visibleTopInset: screen.frame.maxY - screen.visibleFrame.maxY,
             fallback: NSStatusBar.system.thickness)
-        state.indicatorDiameter = MenuSpacePolicy.indicatorDiameter(
-            rowHeight: state.notchHeight, hasNotch: screen.safeAreaInsets.top > 0)
+        if state.notchHeight != notchHeight { state.notchHeight = notchHeight }
+        let diameter = MenuSpacePolicy.indicatorDiameter(rowHeight: notchHeight, hasNotch: hasPhysicalNotch)
+        if state.indicatorDiameter != diameter { state.indicatorDiameter = diameter }
 
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            state.appName = app.localizedName ?? "Active app"
-            state.frontmostBundleIdentifier = app.bundleIdentifier
+            let appName = app.localizedName ?? "Active app"
+            if state.appName != appName { state.appName = appName }
+            if state.frontmostBundleIdentifier != app.bundleIdentifier { state.frontmostBundleIdentifier = app.bundleIdentifier }
             if menuPID != app.processIdentifier {
                 menuPID = app.processIdentifier
                 state.menus = []
@@ -684,16 +758,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                         self.readingMenus = false
                         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                               self.targetScreenFrame == screenFrame else { return }
-                        self.state.trusted = AXIsProcessTrusted()
-                        self.state.menus = result.entries
-                        self.state.menuReadSucceeded = result.error == .success && result.geometryReadable
+                        let trusted = AXIsProcessTrusted()
+                        if self.state.trusted != trusted { self.state.trusted = trusted }
+                        if self.state.menus != result.entries { self.state.menus = result.entries }
+                        let readable = result.error == .success && result.geometryReadable
+                        if self.state.menuReadSucceeded != readable { self.state.menuReadSucceeded = readable }
                         let rowHeight = self.state.notchHeight
                         let width = self.state.notchWidth
                         let menuEnd = MenuSpacePolicy.menuEnd(result.entries, screen: screenFrame,
                                                               primaryTop: top + screenFrame.maxY, menuHeight: rowHeight)
                         let verified = self.state.menuReadSucceeded && menuEnd != nil
-                        self.state.rightMenuFree = self.state.menuReadSucceeded &&
-                            self.menuSpaceIsFree(rightDot, menus: result.entries)
+                        let rightFree = readable && self.menuSpaceIsFree(rightDot, menus: result.entries)
+                        if self.state.rightMenuFree != rightFree { self.state.rightMenuFree = rightFree }
                         if !self.state.hasPhysicalNotch {
                             let body = CGRect(x: centerX - width / 2, y: top, width: width, height: rowHeight)
                             // AX can expose app-menu frames only on the active display.
@@ -712,7 +788,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                             }
                         }
                         if self.state.printSide != printSide { self.state.printSide = printSide }
-                        self.state.menuAccessStatus = self.accessDescription(result.error, geometryReadable: result.geometryReadable)
+                        let accessStatus = self.accessDescription(result.error, geometryReadable: result.geometryReadable)
+                        if self.state.menuAccessStatus != accessStatus { self.state.menuAccessStatus = accessStatus }
                         self.applyPlacement()
                     }
                 }
@@ -722,7 +799,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let centerX = notchGap.map { ($0.0 + $0.1) / 2 } ?? screen.frame.midX
 
         let width: CGFloat = max(420, state.notchWidth + 100)
-        let frame = NSRect(x: centerX - width / 2, y: screen.frame.maxY - state.notchHeight - 480, width: width, height: state.notchHeight + 480)
+        let height = state.notchHeight + state.panelDepth
+        let frame = NSRect(x: centerX - width / 2, y: screen.frame.maxY - height, width: width, height: height)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
     private func applyPlacement() {
@@ -732,21 +810,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let end = MenuSpacePolicy.menuEnd(state.menus, screen: screen.frame,
                                           primaryTop: NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY,
                                           menuHeight: state.notchHeight)
-        state.crowded = MenuSpacePolicy.isCrowded(notchLeft: notchLeft, menuEnd: end,
-                                                 trusted: state.trusted || state.menuReadSucceeded, wasCrowded: state.crowded)
-        state.compactWidth = state.notchWidth
+        let crowded = MenuSpacePolicy.isCrowded(notchLeft: notchLeft, menuEnd: end,
+                                                trusted: state.trusted || state.menuReadSucceeded, wasCrowded: state.crowded)
+        if state.crowded != crowded { state.crowded = crowded }
+        if state.compactWidth != state.notchWidth { state.compactWidth = state.notchWidth }
+        let placement: String
         if state.mergesIndicatorsIntoNotch {
-            state.menuPlacementStatus = "Indicators hidden beside Numbers menus · click the notch to open"
+            placement = "Indicators hidden beside Numbers menus · click the notch to open"
         } else if state.dotOnRight && !state.rightMenuFree {
-            state.menuPlacementStatus = "Dot hidden · right-side menu space unavailable"
+            placement = "Dot hidden · right-side menu space unavailable"
         } else if !state.trusted && !state.menuReadSucceeded {
-            state.menuPlacementStatus = "Right dot · app menu access has not been verified"
+            placement = "Right dot · app menu access has not been verified"
         } else if let end {
             let gap = Int((notchLeft - end).rounded())
-            state.menuPlacementStatus = state.crowded ? "Right dot · app menus leave \(gap) pt beside the notch" : "Left dot · \(gap) pt free beside the notch"
+            placement = state.crowded ? "Right dot · app menus leave \(gap) pt beside the notch" : "Left dot · \(gap) pt free beside the notch"
         } else {
-            state.menuPlacementStatus = "Right dot · menu positions unavailable on this display"
+            placement = "Right dot · menu positions unavailable on this display"
         }
+        if state.menuPlacementStatus != placement { state.menuPlacementStatus = placement }
     }
 
 }
@@ -759,6 +840,11 @@ struct NotchSettingsView: View {
     let resetPermissions: () -> Void
 
     var body: some View {
+        ScrollView { settingsContent }
+            .frame(width: 440)
+    }
+
+    private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Accessibility").font(.title2.weight(.semibold))
             Text("Allow Notch to read menu bar positions so it can place indicators beside your app’s menus.")
@@ -766,6 +852,12 @@ struct NotchSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Label(state.trusted ? "Access granted" : "Access required",
                   systemImage: state.trusted ? "checkmark.circle.fill" : "exclamationmark.circle")
+            if !state.trusted {
+                Text("If Notch isn’t listed in System Settings, add Notch.app using the + button.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text(state.menuAccessStatus)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -786,7 +878,7 @@ struct NotchSettingsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Divider()
-            Toggle("Open playback pill when clicking a dot", isOn: $state.opensPlaybackPillOnDotClick)
+            Toggle("Open an activity pill when clicking an indicator", isOn: $state.opensPlaybackPillOnDotClick)
             HStack(spacing: 16) {
                 Text("Close after")
                     .fixedSize()
@@ -802,26 +894,61 @@ struct NotchSettingsView: View {
                     .accessibilityHidden(true)
             }
             .disabled(!state.opensPlaybackPillOnDotClick)
-            Toggle("Show Lyrics button in playback pill", isOn: $state.playbackPillLyricsEnabled)
-                .disabled(!state.opensPlaybackPillOnDotClick)
-            Text("Lyrics uses LRCLIB and shares the track title, artist, and duration when opened.")
+            Toggle("Show Lyrics button in playback pill", isOn: $state.playbackLyricsEnabled)
+            Toggle("Show Lyrics button in hover panel", isOn: $state.hoverLyricsEnabled)
+            Picker("Lyrics playback", selection: $state.lyricsPlaybackMode) {
+                ForEach(LyricsPlaybackMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Toggle("Show Mac battery and audio dot when idle", isOn: $state.showsIdleSystemDot)
+            Text("Lyrics uses LRCLIB and shares the track title, artist, and duration when displayed.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
+                    Text("Accent color").accessibilityHidden(true)
+                    Picker("Accent color", selection: $state.accentMode) {
+                        ForEach(AccentMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                GridRow {
+                    Text("Preset colors")
+                    ThemeSwatches(selection: state.accentMode == .preset ? state.theme : nil, select: state.selectPreset)
+                }
+                if state.accentMode == .custom {
+                    GridRow {
+                        Text("Custom sRGB color").accessibilityHidden(true)
+                        ColorPicker("Custom sRGB color", selection: Binding(
+                            get: { Color(nsColor: state.customAccent) },
+                            set: { state.setCustomAccent($0) }
+                        ), supportsOpacity: false)
+                        .labelsHidden()
+                    }
+                }
+            }
             Divider()
             Button("Reset App Permissions…", action: resetPermissions)
                 .disabled(state.resettingPermissions)
         }
         .padding(24)
-        .frame(width: 440, alignment: .leading)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 struct NotchView: View {
     @ObservedObject var state: NotchState
     @ObservedObject var reminders: RemindersActivity
+    let resizePanel: () -> Void
     @Environment(\.accessibilityReduceMotion) var reduceMotion
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private struct PillTimeout: Equatable {
         let duration: Double
@@ -841,9 +968,9 @@ struct NotchView: View {
                         .contentShape(Rectangle()).onTapGesture(perform: toggleMusic)
                 }
                 if state.expanded && state.showsPlaybackPill {
-                    playbackPill
+                    activityPill
                         .frame(maxWidth: .infinity)
-                        .background(.black, in: RoundedRectangle(cornerRadius: 24))
+                        .background { playbackPillBackground }
                         .padding(.top, state.playbackPillGap)
                         .transition(reduceMotion ? .opacity : .offset(y: -state.playbackPillGap).combined(with: .opacity))
                         .task(id: PillTimeout(duration: state.playbackPillDuration, lyricsVisible: state.lyricsVisible)) {
@@ -868,9 +995,10 @@ struct NotchView: View {
                                 transportControls(playing: playback.playing)
                             }
                             Spacer(minLength: 4)
-                            MusicSpectrum(tint: state.theme.nsColor, playing: playback.playing, reduceMotion: reduceMotion)
+                            MusicSpectrum(tint: state.accentNSColor, playing: playback.playing, reduceMotion: reduceMotion)
                                 .frame(width: 26, height: 20)
                                 .transaction { $0.animation = nil; $0.disablesAnimations = true }
+                            if state.hoverLyricsEnabled { lyricsButton }
                             Button(action: closeMenu) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
                                 .buttonStyle(.plain).foregroundStyle(.gray).help("Close music view")
                         }
@@ -884,6 +1012,11 @@ struct NotchView: View {
                     StackedMusicSliders(timeline: state.timeline, volume: state.volume, accent: state.accent,
                                         trackAvailable: !state.teamsAudio.isActive)
                         .padding(.horizontal, 18).padding(.bottom, 14)
+                    if state.lyricsVisible, let playback = state.playback {
+                        lyricsView(playback)
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 14)
+                    }
                     VStack(alignment: .leading, spacing: 10) {
                         if let count = reminders.dueCount, count > 0 {
                             Button(action: RemindersActivity.openApp) {
@@ -933,7 +1066,6 @@ struct NotchView: View {
                             .accessibilityLabel("Refresh AirPods battery")
                             .help("Refresh AirPods battery")
                         }
-                        ThemeSwatches(selection: $state.theme)
                         Divider().overlay(.white.opacity(0.12))
                         HStack {
                             Toggle("Open on hover", isOn: $state.hoverToOpen).toggleStyle(ThemeSwitchStyle(color: state.accent)).controlSize(.mini)
@@ -948,7 +1080,15 @@ struct NotchView: View {
             // Leave it transparent when collapsed, exposing the real hardware outline.
             .background {
                 if !state.showsPlaybackPill {
-                    UnevenNotch().fill(state.expanded || state.rendersNotch ? Color.black : Color.clear)
+                    let shape = UnevenNotch()
+                    shape.fill(state.expanded || state.rendersNotch ? Color.black : Color.clear)
+                        .overlay {
+                            if state.expanded, !state.teamsAudio.isActive, !reduceTransparency,
+                               let image = state.playback?.artwork {
+                                blurredAlbumArtwork(image, shade: 0.76)
+                                    .clipShape(shape)
+                            }
+                        }
                 }
             }
             .tint(state.accent)
@@ -959,10 +1099,11 @@ struct NotchView: View {
             .onHover(perform: handleHover)
             Spacer(minLength: 0)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onChange(of: state.panelDepth) { _, _ in resizePanel() }
         .overlay(alignment: .top) {
             if state.showsPrintActivity, let activity = state.printActivity, let side = state.printSide {
                 let rect = side.frame(centerX: 0, rowTop: 0, notchWidth: state.notchWidth, rowHeight: state.notchHeight)
-                Button(action: toggleMusic) {
+                Button { clickIndicator(.printQueue) } label: {
                     PrintIndicator(activity: activity, side: side, accent: state.accent)
                         .frame(width: rect.width, height: rect.height)
                         .background(.black, in: Capsule())
@@ -972,12 +1113,12 @@ struct NotchView: View {
                 .accessibilityLabel(activity.label)
                 .accessibilityValue(activity.progress.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "Progress unavailable")
                 .help(activity.label)
-                .onHover(perform: handleHover)
+                .onHover(perform: handleDotHover)
                 .offset(x: rect.midX, y: rect.minY)
             }
             ForEach(state.airPodsDots) { dot in
                 if let pods = state.airPods {
-                    Button(action: clickDot) {
+                    Button { clickIndicator(.airPods(pods)) } label: {
                         AirPodsDotView(pods: pods, battery: dot.isBattery, accent: state.accent, diameter: state.indicatorDiameter)
                     }
                     .buttonStyle(.plain)
@@ -989,19 +1130,29 @@ struct NotchView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.7)))
                 }
             }
-            if state.showsDetachedDot {
-                Button(action: clickDot) {
+            if state.showsDetachedDot, let activity = state.detachedActivity {
+                Button { clickIndicator(activity) } label: {
                     Group {
-                        if state.showsTeamsDot {
+                        switch activity {
+                        case .teams:
                             teamsIcon(size: 15, microphoneBadge: true)
-                        } else if let event = state.connection {
+                        case .connection(let event):
                             Image(systemName: event.symbol).font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(event.connected ? .green : .orange)
-                        } else if let playback = state.playback {
-                            artwork(playback).frame(width: 12, height: 12).clipShape(Circle())
-                        } else {
-                            Image(systemName: "checklist").font(.system(size: 11, weight: .semibold))
+                        case .playback:
+                            if let playback = state.playback {
+                                artwork(playback).frame(width: 12, height: 12).clipShape(Circle())
+                            }
+                        case .reminders:
+                            Image(systemName: "checklist").foregroundStyle(state.accent)
+                        case .systemStatus:
+                            Image(systemName: state.battery?.symbol ?? "speaker.wave.2")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 14, height: 10)
                                 .foregroundStyle(state.accent)
+                        case .printQueue, .airPods:
+                            EmptyView()
                         }
                     }.frame(width: 22, height: 22)
                         .background(.black, in: Circle())
@@ -1009,8 +1160,8 @@ struct NotchView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(detachedDotLabel)
-                .help(detachedDotLabel)
+                .accessibilityLabel(indicatorLabel(activity))
+                .help(indicatorLabel(activity))
                 .onHover(perform: handleDotHover)
                 .scaleEffect(state.indicatorDiameter / 22)
                 .offset(x: state.dotCenterX, y: (state.notchHeight - 22) / 2)
@@ -1022,55 +1173,149 @@ struct NotchView: View {
         .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: state.airPodsDots)
     }
 
+    private var playbackPillBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: 24)
+        return shape.fill(.black)
+            .overlay {
+                if state.isMusicPill, !reduceTransparency, let image = state.playback?.artwork {
+                    blurredAlbumArtwork(image, shade: state.lyricsVisible ? 0.64 : 0.84)
+                        .clipShape(shape)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func blurredAlbumArtwork(_ image: NSImage, shade: Double) -> some View {
+        GeometryReader { geometry in
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
+                .scaleEffect(1.18)
+                .blur(radius: 24, opaque: true)
+                .overlay(.black.opacity(shade))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var activityPill: some View {
+        if state.isMusicPill {
+            playbackPill
+        } else if let activity = state.pillActivity {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    activityDetails(activity)
+                    Spacer(minLength: 8)
+                    pillCloseButton
+                }
+                switch activity {
+                case .printQueue:
+                    if let progress = state.printActivity?.progress {
+                        ProgressView(value: progress).tint(state.accent)
+                    }
+                case .reminders:
+                    Button("Open Reminders", action: RemindersActivity.openApp)
+                case .teams:
+                    ThemedSlider(value: .constant(0), range: 0...1, color: state.accent,
+                                 label: "Track position", onEditingChanged: { _ in })
+                        .frame(height: 18)
+                        .disabled(true)
+                default:
+                    EmptyView()
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+    }
+
+    @ViewBuilder
+    private func activityDetails(_ activity: NotchActivity) -> some View {
+        switch activity {
+        case .airPods(let initial):
+            let pods = state.airPods.flatMap { $0.identity == initial.identity ? $0 : nil }
+            pillSummary(initial.name, detail: pods?.details ?? state.airPodsMessage, symbol: initial.symbol)
+        case .printQueue:
+            let printing = state.printActivity
+            let detail = printing?.progress?.formatted(.percent.precision(.fractionLength(0))) ??
+                (printing == nil ? "No active jobs reported" : "Progress unavailable")
+            pillSummary(printing?.label ?? "Print queue", detail: detail, symbol: "printer.fill")
+        case .reminders:
+            let count = reminders.dueCount ?? 0
+            let detail = count == 1 ? "1 reminder due" : count == 0 ? "No reminders due" : "\(count) reminders due"
+            pillSummary("Reminders", detail: detail, symbol: "checklist")
+        case .teams:
+            if state.teamsAudio.isActive {
+                teamsAudioLabel
+            } else {
+                pillSummary("Microsoft Teams", detail: "Audio inactive", symbol: "person.2.fill")
+            }
+        case .connection(let event):
+            pillSummary(event.title, detail: event.symbol == "bolt.fill" || event.symbol == "powerplug"
+                        ? state.battery.map { "\($0.percent)% · \($0.description)" } : nil, symbol: event.symbol)
+        case .systemStatus:
+            let battery = state.battery
+            pillSummary(battery.map { "Mac battery · \($0.percent)%" } ?? "Audio output",
+                        detail: state.audioOutput, symbol: battery?.symbol ?? "speaker.wave.2")
+        case .playback:
+            EmptyView()
+        }
+    }
+
+    private func pillSummary(_ title: String, detail: String?, symbol: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(state.accent)
+                .frame(width: 28)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.headline).lineLimit(2)
+                if let detail {
+                    Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+        }
+    }
+
+    private var pillCloseButton: some View {
+        Button(action: closeMenu) {
+            Image(systemName: "xmark").frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close activity pill")
+    }
+
     private var playbackPill: some View {
         VStack(spacing: 8) {
             HStack(spacing: 10) {
-                if state.teamsAudio.isActive {
-                    teamsAudioLabel
-                } else if let playback = state.playback {
+                if let playback = state.playback {
                     artwork(playback).frame(width: 38, height: 38)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(playback.title).font(.headline).lineLimit(1)
                         Text(playback.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer()
-                    MusicSpectrum(tint: state.theme.nsColor, playing: playback.playing, reduceMotion: reduceMotion)
+                    MusicSpectrum(tint: state.accentNSColor, playing: playback.playing, reduceMotion: reduceMotion)
                         .frame(width: 24, height: 18)
                 } else {
                     Text(state.playbackStatus).font(.callout)
                     Spacer()
                 }
-                if state.playbackPillLyricsEnabled, state.playback != nil, !state.teamsAudio.isActive {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                            state.showsPlaybackPillLyrics.toggle()
-                        }
-                    } label: {
-                        Image(systemName: state.lyricsVisible ? "quote.bubble.fill" : "quote.bubble")
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(state.lyricsVisible ? state.accent : .white)
-                    .accessibilityLabel(state.lyricsVisible ? "Hide lyrics" : "Show lyrics")
-                    .help(state.lyricsVisible ? "Hide lyrics" : "Show lyrics")
+                if state.playbackLyricsEnabled, state.playback != nil {
+                    lyricsButton
                 }
-                Button(action: closeMenu) {
-                    Image(systemName: "xmark").frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close playback pill")
+                pillCloseButton
             }
-            if state.teamsAudio.isActive {
-                ThemedSlider(value: .constant(0), range: 0...1, color: state.accent,
-                             label: "Track position", onEditingChanged: { _ in })
-                    .frame(height: 18)
-                    .disabled(true)
-            } else if let playback = state.playback {
+            if let playback = state.playback {
                 PlaybackPillTimeline(timeline: state.timeline, accent: state.accent)
                 transportControls(playing: playback.playing)
                 if state.lyricsVisible {
-                    PlaybackLyrics(track: playback, timeline: state.timeline, accent: state.accent)
-                        .id(playback.id)
+                    lyricsView(playback)
                 }
             }
         }
@@ -1078,41 +1323,39 @@ struct NotchView: View {
         .padding(.vertical, 12)
     }
 
-    private func transportControls(playing: Bool) -> some View {
-        HStack(spacing: 12) {
-            Button { state.skipTrack?(.previous) } label: {
-                Image(systemName: "backward.fill")
-                    .frame(width: 36, height: 32)
-                    .contentShape(Rectangle())
-            }.accessibilityLabel("Previous track").help("Previous track")
-            Button { state.togglePlayback?() } label: {
-                Image(systemName: playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 21, weight: .semibold))
-                    .frame(width: 36, height: 32)
-                    .contentShape(Rectangle())
-            }.accessibilityLabel(playing ? "Pause playback" : "Resume playback")
-                .help(playing ? "Pause playback" : "Resume playback")
-            Button { state.skipTrack?(.next) } label: {
-                Image(systemName: "forward.fill")
-                    .frame(width: 36, height: 32)
-                    .contentShape(Rectangle())
-            }.accessibilityLabel("Next track").help("Next track")
+    private var lyricsButton: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                state.showsPlaybackLyrics.toggle()
+            }
+        } label: {
+            Image(systemName: state.lyricsVisible ? "quote.bubble.fill" : "quote.bubble")
+                .frame(width: 24, height: 24)
         }
-        .font(.system(size: 17, weight: .semibold))
         .buttonStyle(.plain)
-        .foregroundStyle(state.accent)
-        .disabled(state.skippingTrack || state.changingPlayback)
-
+        .foregroundStyle(state.lyricsVisible ? state.accent : .white)
+        .accessibilityLabel(state.lyricsVisible ? "Hide lyrics" : "Show lyrics")
+        .help(state.lyricsVisible ? "Hide lyrics" : "Show lyrics")
     }
 
-    private func clickDot() {
+    private func lyricsView(_ playback: NowPlayingTrack) -> some View {
+        PlaybackLyrics(track: playback, timeline: state.timeline, accent: state.accent, mode: state.lyricsPlaybackMode)
+            .id(playback.id)
+    }
+
+    private func transportControls(playing: Bool) -> some View {
+        PlaybackTransportControls(playing: playing, busy: state.skippingTrack || state.changingPlayback,
+                                  accent: state.accent, skip: state.skipTrack, toggle: state.togglePlayback)
+    }
+
+    private func clickIndicator(_ activity: NotchActivity) {
         guard state.opensPlaybackPillOnDotClick else {
             toggleMusic()
             return
         }
         state.hoverWork?.cancel()
         state.pinned = true
-        setExpanded(true, asPlaybackPill: true)
+        setExpanded(true, activity: activity)
     }
 
     private func handleDotHover(_ inside: Bool) {
@@ -1121,10 +1364,11 @@ struct NotchView: View {
 
     func closeMenu() { state.hoverWork?.cancel(); state.pinned = false; setExpanded(false) }
 
-    func setExpanded(_ value: Bool, asPlaybackPill: Bool = false) {
+    func setExpanded(_ value: Bool, activity: NotchActivity? = nil) {
         withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85)) {
-            state.showsPlaybackPill = value && asPlaybackPill
-            if !state.showsPlaybackPill { state.showsPlaybackPillLyrics = false }
+            state.pillActivity = value ? activity : nil
+            state.showsPlaybackPill = value && activity != nil
+            if !value { state.showsPlaybackLyrics = false }
             state.expanded = value
         }
         state.updatePlaybackPolling()
@@ -1185,10 +1429,16 @@ struct NotchView: View {
         .accessibilityHidden(true)
     }
 
-    private var detachedDotLabel: String {
-        if state.showsTeamsDot { return "Microsoft Teams · " + state.teamsAudio.detail }
-        if let event = state.connection { return event.title }
-        return state.playback == nil ? "Show reminders due" : "Show now playing"
+    private func indicatorLabel(_ activity: NotchActivity) -> String {
+        switch activity {
+        case .teams: return "Microsoft Teams · " + state.teamsAudio.detail
+        case .connection(let event): return event.title
+        case .playback: return "Show now playing"
+        case .reminders: return "Show reminders due"
+        case .systemStatus: return "Show Mac battery and audio output"
+        case .printQueue: return "Show print queue"
+        case .airPods(let pods): return pods.name
+        }
     }
 
     func artwork(_ playback: NowPlayingTrack) -> some View {
