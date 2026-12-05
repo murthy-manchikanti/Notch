@@ -10,6 +10,20 @@ final class NotchState: ObservableObject {
     let reminders = RemindersActivity()
     let timeline = PlaybackTimeline()
     let volume = SystemVolume()
+    var notchIsVisible = true
+
+    func updatePlaybackPolling() {
+        if expanded && notchIsVisible {
+            timeline.start()
+        } else {
+            timeline.stop()
+        }
+        if expanded && notchIsVisible && !showsPlaybackPill {
+            volume.start()
+        } else {
+            volume.stop()
+        }
+    }
     var skipTrack: ((TrackSkip) -> Void)?
     var togglePlayback: (() -> Void)?
     @Published var changingPlayback = false
@@ -22,6 +36,23 @@ final class NotchState: ObservableObject {
     }
     @Published var opensPlaybackPillOnDotClick = UserDefaults.standard.bool(forKey: "opensPlaybackPillOnDotClick") {
         didSet { UserDefaults.standard.set(opensPlaybackPillOnDotClick, forKey: "opensPlaybackPillOnDotClick") }
+    }
+    @Published var playbackPillLyricsEnabled = UserDefaults.standard.bool(forKey: "playbackPillLyricsEnabled") {
+        didSet {
+            UserDefaults.standard.set(playbackPillLyricsEnabled, forKey: "playbackPillLyricsEnabled")
+            if !playbackPillLyricsEnabled { showsPlaybackPillLyrics = false }
+        }
+    }
+    @Published var showsPlaybackPillLyrics = false
+    var lyricsVisible: Bool { showsPlaybackPillLyrics && playback != nil && !teamsAudio.isActive }
+    static let playbackPillDurationRange: ClosedRange<Double> = 1...30
+    @Published var playbackPillDuration = NotchState.savedPlaybackPillDuration() {
+        didSet { UserDefaults.standard.set(playbackPillDuration, forKey: "playbackPillDuration") }
+    }
+
+    private static func savedPlaybackPillDuration() -> Double {
+        let saved = UserDefaults.standard.object(forKey: "playbackPillDuration") as? Double ?? 7
+        return playbackPillDurationRange.contains(saved) ? saved.rounded() : 7
     }
     @Published var printActivity: PrintActivity?
     @Published var printSide: PrintIndicatorSide?
@@ -109,7 +140,7 @@ final class OverlayHost: NSHostingView<NotchView> {
         if state.showsPlaybackPill {
             let hitsNotch = topDistance >= 0 && topDistance <= state.notchHeight &&
                 distanceFromCenter <= state.notchWidth / 2
-            let hitsPill = topDistance >= state.playbackPillTop && topDistance <= state.playbackPillTop + 150 &&
+            let hitsPill = topDistance >= state.playbackPillTop && topDistance <= state.playbackPillTop + 150 + (state.lyricsVisible ? PlaybackLyrics.height + 8 : 0) &&
                 distanceFromCenter <= state.panelWidth / 2
             guard hitsNotch || hitsPill else { return nil }
         } else {
@@ -121,7 +152,7 @@ final class OverlayHost: NSHostingView<NotchView> {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSWindowDelegate {
     let state = NotchState()
     private var reminders: RemindersActivity { state.reminders }
     private var remindersTimer: Timer?
@@ -132,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var readingPrintQueue = false
     private var checkingForUpdates = false
     private var settingsWindow: NSWindow?
+    private var settingsWindowOrigin: NSPoint?
     private var targetScreen: NSScreen?
     private var targetScreenFrame: CGRect?
     var bridge: NowPlayingMonitor?
@@ -182,17 +214,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in self?.refresh() }
         printTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refreshPrintActivity() }
+        printTimer?.tolerance = 0.3
         refreshPrintActivity()
         remindersTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { await self?.reminders.refresh() }
         }
+        remindersTimer?.tolerance = 1
         Task { await reminders.refresh() }
         bridge = NowPlayingMonitor { [weak self] playback in
             guard let self else { return }
             self.state.playback = playback
             self.state.timeline.update(playback)
         }
-        bridge?.status = { [weak self] message in self?.state.playbackStatus = message }
+        bridge?.status = { [weak self] message in
+            guard let self, self.state.playbackStatus != message else { return }
+            self.state.playbackStatus = message
+        }
         bridge?.start()
         state.timeline.seekRequested = { [weak self] position, id, completion in
             guard let self, let bridge = self.bridge else { completion(false); return }
@@ -217,12 +254,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 if !success { self?.state.skipMessage = "This player couldn’t change playback" }
             }
         }
-        state.timeline.start()
-        state.volume.start()
         systemStatus.update = { [weak self] snapshot, events in
             guard let self else { return }
-            self.state.battery = snapshot.battery
-            self.state.audioOutput = snapshot.audioName
+            if self.state.battery != snapshot.battery { self.state.battery = snapshot.battery }
+            if self.state.audioOutput != snapshot.audioName { self.state.audioOutput = snapshot.audioName }
             if self.state.teamsAudio != snapshot.teamsAudio { self.state.teamsAudio = snapshot.teamsAudio }
             self.airPodsMonitor.outputChanged(snapshot.audioName)
             self.connectionQueue.append(contentsOf: events)
@@ -390,20 +425,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 resetPermissions: { [weak self] in self?.resetPermissions() }
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 430),
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 550),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
             )
             window.title = "Notch Settings"
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.contentView = NSHostingView(rootView: content)
-            window.center()
+            if let settingsWindowOrigin {
+                window.setFrameOrigin(settingsWindowOrigin)
+            } else {
+                window.center()
+            }
             settingsWindow = window
         }
         refresh()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        settingsWindowOrigin = window.frame.origin
+        settingsWindow = nil
     }
 
     private func resetPermissions() {
@@ -470,7 +516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc func toggleVisible() {
-        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+        state.notchIsVisible = !panel.isVisible
+        if state.notchIsVisible { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
+        state.updatePlaybackPolling()
     }
     func applicationWillTerminate(_ notification: Notification) { timer?.invalidate(); printTimer?.invalidate(); remindersTimer?.invalidate(); bridge?.stop(); state.timeline.stop(); state.volume.stop(); systemStatus.stop(); airPodsMonitor.stop(); airPodsNoticeExpiry?.cancel() }
     @objc func quit() { NSApp.terminate(nil) }
@@ -739,6 +787,27 @@ struct NotchSettingsView: View {
                 .foregroundStyle(.secondary)
             Divider()
             Toggle("Open playback pill when clicking a dot", isOn: $state.opensPlaybackPillOnDotClick)
+            HStack(spacing: 16) {
+                Text("Close after")
+                    .fixedSize()
+                    .accessibilityHidden(true)
+                Slider(value: $state.playbackPillDuration, in: NotchState.playbackPillDurationRange, step: 1) {
+                    Text("Close after")
+                }
+                .labelsHidden()
+                .accessibilityValue("\(Int(state.playbackPillDuration)) seconds")
+                Text("\(Int(state.playbackPillDuration)) s")
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
+                    .accessibilityHidden(true)
+            }
+            .disabled(!state.opensPlaybackPillOnDotClick)
+            Toggle("Show Lyrics button in playback pill", isOn: $state.playbackPillLyricsEnabled)
+                .disabled(!state.opensPlaybackPillOnDotClick)
+            Text("Lyrics uses LRCLIB and shares the track title, artist, and duration when opened.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Divider()
             Button("Reset App Permissions…", action: resetPermissions)
                 .disabled(state.resettingPermissions)
@@ -753,6 +822,11 @@ struct NotchView: View {
     @ObservedObject var state: NotchState
     @ObservedObject var reminders: RemindersActivity
     @Environment(\.accessibilityReduceMotion) var reduceMotion
+
+    private struct PillTimeout: Equatable {
+        let duration: Double
+        let lyricsVisible: Bool
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -772,6 +846,16 @@ struct NotchView: View {
                         .background(.black, in: RoundedRectangle(cornerRadius: 24))
                         .padding(.top, state.playbackPillGap)
                         .transition(reduceMotion ? .opacity : .offset(y: -state.playbackPillGap).combined(with: .opacity))
+                        .task(id: PillTimeout(duration: state.playbackPillDuration, lyricsVisible: state.lyricsVisible)) {
+                            guard !state.lyricsVisible else { return }
+                            do {
+                                try await Task.sleep(for: .seconds(state.playbackPillDuration))
+                                guard !Task.isCancelled, state.showsPlaybackPill, !state.lyricsVisible else { return }
+                                closeMenu()
+                            } catch {
+                                // Closing the pill cancels its timeout.
+                            }
+                        }
                 } else if state.expanded {
                     if state.teamsAudio.isActive {
                         teamsAudioLabel.padding(.horizontal, 18).padding(.vertical, 14)
@@ -956,6 +1040,20 @@ struct NotchView: View {
                     Text(state.playbackStatus).font(.callout)
                     Spacer()
                 }
+                if state.playbackPillLyricsEnabled, state.playback != nil, !state.teamsAudio.isActive {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                            state.showsPlaybackPillLyrics.toggle()
+                        }
+                    } label: {
+                        Image(systemName: state.lyricsVisible ? "quote.bubble.fill" : "quote.bubble")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(state.lyricsVisible ? state.accent : .white)
+                    .accessibilityLabel(state.lyricsVisible ? "Hide lyrics" : "Show lyrics")
+                    .help(state.lyricsVisible ? "Hide lyrics" : "Show lyrics")
+                }
                 Button(action: closeMenu) {
                     Image(systemName: "xmark").frame(width: 24, height: 24)
                 }
@@ -970,6 +1068,10 @@ struct NotchView: View {
             } else if let playback = state.playback {
                 PlaybackPillTimeline(timeline: state.timeline, accent: state.accent)
                 transportControls(playing: playback.playing)
+                if state.lyricsVisible {
+                    PlaybackLyrics(track: playback, timeline: state.timeline, accent: state.accent)
+                        .id(playback.id)
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -1022,8 +1124,10 @@ struct NotchView: View {
     func setExpanded(_ value: Bool, asPlaybackPill: Bool = false) {
         withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85)) {
             state.showsPlaybackPill = value && asPlaybackPill
+            if !state.showsPlaybackPill { state.showsPlaybackPillLyrics = false }
             state.expanded = value
         }
+        state.updatePlaybackPolling()
     }
 
     func handleHover(_ inside: Bool) {

@@ -13,7 +13,7 @@ let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh:
 let png = image.representation(using: .png, properties: [:])!.base64EncodedString()
 let envelope: [String: Any] = ["type": "data", "diff": false, "payload": ["title":"Artwork", "playing": true, "artworkData":png]]
 let artwork = NowPlayingDecoder.decode(try! JSONSerialization.data(withJSONObject: envelope))?.artwork
-precondition(artwork != nil && artwork!.size.width <= 128 && artwork!.size.height <= 128)
+precondition(artwork != nil && artwork!.size.width <= 96 && artwork!.size.height <= 96)
 print("Passed 7 Now Playing decode/artwork checks")
 
 for (width, height) in [(320, 180), (180, 320), (180, 180)] {
@@ -24,7 +24,7 @@ for (width, height) in [(320, 180), (180, 320), (180, 180)] {
     context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
     context.fill(CGRect(x: (width - side) / 2, y: (height - side) / 2, width: side, height: side))
     let square = NowPlayingDecoder.squareArtwork(context.makeImage()!)!
-    precondition(square.width == square.height && square.width <= 128)
+    precondition(square.width == square.height && square.width <= 96)
     let pixels = NSBitmapImageRep(cgImage: square)
     let corner = pixels.colorAt(x: 0, y: 0)!.usingColorSpace(.deviceRGB)!
     precondition(corner.blueComponent > 0.95 && corner.redComponent < 0.05, "Side background must be removed")
