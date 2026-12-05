@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ImageIO
 
 enum TrackSkip: Int {
@@ -36,7 +37,8 @@ enum NowPlayingDecoder {
         guard side > 0, let cropped = image.cropping(to: CGRect(
             x: (image.width - side) / 2, y: (image.height - side) / 2,
             width: side, height: side)) else { return nil }
-        let outputSide = min(128, side)
+        // The largest artwork view is 44 points, so 96 pixels covers Retina.
+        let outputSide = min(96, side)
         guard let context = CGContext(data: nil, width: outputSide, height: outputSide,
                                       bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(),
@@ -48,10 +50,10 @@ enum NowPlayingDecoder {
 
     static func decode(_ data: Data) -> NowPlayingTrack? {
         guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        return decode(envelope, reusing: nil, previousArtwork: nil)
+        return decode(envelope, reusing: nil, reuseArtwork: false)
     }
 
-    static func decode(_ envelope: [String: Any], reusing previous: NowPlayingTrack?, previousArtwork: String?) -> NowPlayingTrack? {
+    static func decode(_ envelope: [String: Any], reusing previous: NowPlayingTrack?, reuseArtwork: Bool) -> NowPlayingTrack? {
         guard envelope["type"] as? String == "data",
               envelope["diff"] as? Bool == false,
               let payload = envelope["payload"] as? [String: Any],
@@ -59,7 +61,7 @@ enum NowPlayingDecoder {
               let title = payload["title"] as? String, !title.isEmpty else { return nil }
         let artworkData = payload["artworkData"] as? String
         var image: NSImage?
-        if let previous, artworkData == previousArtwork {
+        if let previous, reuseArtwork {
             image = previous.artwork
         } else if let base64 = artworkData,
            let bytes = Data(base64Encoded: base64),
@@ -92,9 +94,9 @@ final class NowPlayingMonitor {
     private var commands: [Process] = []
     private var output: Pipe?
     private var buffer = Data()
-    private var lastLine: Data?
+    private var lastLine: SHA256.Digest?
     private var lastTrack: NowPlayingTrack?
-    private var lastArtwork: String?
+    private var lastArtwork: SHA256.Digest?
     private let update: (NowPlayingTrack?) -> Void
     var status: ((String) -> Void)?
 
@@ -118,7 +120,9 @@ final class NowPlayingMonitor {
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { handle.readabilityHandler = nil; return }
-            self?.queue.async { [weak self] in self?.consume(data) }
+            guard let self else { return }
+            // Apply backpressure to the pipe instead of retaining queued artwork messages.
+            self.queue.sync { self.consume(data) }
         }
         process.terminationHandler = { [weak self] _ in
             self?.publish(nil, "System Now Playing unavailable — restart Notch to retry")
@@ -142,17 +146,33 @@ final class NowPlayingMonitor {
             buffer.removeAll()
             return
         }
-        while let end = buffer.firstIndex(of: 10) {
-            let line = Data(buffer[..<end])
-            buffer.removeSubrange(...end)
-            guard line != lastLine,
-                  let envelope = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-            lastLine = line
-            let track = NowPlayingDecoder.decode(envelope, reusing: lastTrack, previousArtwork: lastArtwork)
-            lastTrack = track
-            lastArtwork = (envelope["payload"] as? [String: Any])?["artworkData"] as? String
-            publish(track, track.map { $0.playing ? "System Now Playing" : "Playback paused" } ?? "No media playing")
+        var remaining = buffer[...]
+        while let end = remaining.firstIndex(of: 10) {
+            autoreleasepool { consumeLine(remaining[..<end]) }
+            remaining = remaining[remaining.index(after: end)...]
         }
+        // Detach a partial frame from the storage of any large completed frames.
+        if remaining.startIndex != buffer.startIndex {
+            buffer = remaining.withUnsafeBytes { Data($0) }
+        }
+    }
+
+    private func consumeLine(_ line: Data) {
+        let digest = SHA256.hash(data: line)
+        guard digest != lastLine,
+              let envelope = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        lastLine = digest
+
+        var artwork = (envelope["payload"] as? [String: Any])?["artworkData"] as? String
+        let artworkDigest = artwork?.withUTF8 { bytes in
+            var hasher = SHA256()
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+            return hasher.finalize()
+        }
+        let track = NowPlayingDecoder.decode(envelope, reusing: lastTrack, reuseArtwork: artworkDigest == lastArtwork)
+        lastTrack = track
+        lastArtwork = artworkDigest
+        publish(track, track.map { $0.playing ? "System Now Playing" : "Playback paused" } ?? "No media playing")
     }
 
     private func publish(_ track: NowPlayingTrack?, _ message: String) {

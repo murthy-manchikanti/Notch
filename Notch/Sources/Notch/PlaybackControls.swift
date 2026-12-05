@@ -18,11 +18,18 @@ final class PlaybackTimeline: ObservableObject {
     var seekRequested: ((Double, String, @escaping (Bool) -> Void) -> Void)?
 
     func start() {
+        guard timer == nil else { return }
+        refresh()
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        dragging = false
+        dragTrackID = nil
+    }
 
     func update(_ track: NowPlayingTrack?) {
         if self.track?.id != track?.id {
@@ -36,20 +43,24 @@ final class PlaybackTimeline: ObservableObject {
             pendingSeek = nil
         }
         self.track = track
-        duration = track?.duration ?? 0
-        canSeek = track?.canSeek ?? false
+        let nextDuration = track?.duration ?? 0
+        let nextCanSeek = track?.canSeek ?? false
+        if duration != nextDuration { duration = nextDuration }
+        if canSeek != nextCanSeek { canSeek = nextCanSeek }
         refresh()
     }
 
     private func refresh() {
         guard !dragging else { return }
         let date = now()
+        let nextPosition: Double
         if let pending = pendingSeek, date < pending.deadline {
-            position = pending.optimistic.position(at: date)
+            nextPosition = pending.optimistic.position(at: date)
         } else {
             pendingSeek = nil
-            position = track?.position(at: date) ?? 0
+            nextPosition = track?.position(at: date) ?? 0
         }
+        if position != nextPosition { position = nextPosition }
     }
 
     func scrub(_ editing: Bool) {
@@ -106,6 +117,7 @@ final class SystemVolume: ObservableObject {
     private var muteAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
 
     func start() {
+        guard timer == nil else { return }
         refresh()
         // Some drivers don't publish reliable volume notifications. A 100 ms read
         // follows hardware keys, Control Center, mute, and output-device changes.
@@ -113,14 +125,19 @@ final class SystemVolume: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        dragging = false
+    }
 
     func refresh(publishVolume: Bool = true) {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var current: AudioDeviceID = 0
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &current) == noErr, current != 0 else {
-            canSet = false; return
+            if canSet { canSet = false }
+            return
         }
         if device != current {
             pendingVolume = nil
