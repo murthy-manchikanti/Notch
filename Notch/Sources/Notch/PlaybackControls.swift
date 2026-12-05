@@ -53,14 +53,17 @@ final class PlaybackTimeline: ObservableObject {
     private func refresh() {
         guard !dragging else { return }
         let date = now()
-        let nextPosition: Double
-        if let pending = pendingSeek, date < pending.deadline {
-            nextPosition = pending.optimistic.position(at: date)
-        } else {
-            pendingSeek = nil
-            nextPosition = track?.position(at: date) ?? 0
-        }
+        if let pending = pendingSeek, date >= pending.deadline { pendingSeek = nil }
+        let nextPosition = position(at: date)
         if position != nextPosition { position = nextPosition }
+    }
+
+    func position(at date: Date) -> Double {
+        if dragging { return position }
+        if let pending = pendingSeek, date < pending.deadline {
+            return pending.optimistic.position(at: date)
+        }
+        return track?.position(at: date) ?? 0
     }
 
     func scrub(_ editing: Bool) {
@@ -275,5 +278,46 @@ struct PlaybackPillTimeline: View {
             }
         }
         .font(.system(size: 10))
+    }
+}
+
+struct PlaybackTransportControls: View {
+    let playing: Bool
+    let busy: Bool
+    let accent: Color
+    let skip: ((TrackSkip) -> Void)?
+    let toggle: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { skip?(.previous) } label: {
+                Image(systemName: "backward.fill")
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Previous track")
+            .help("Previous track")
+
+            Button { toggle?() } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(playing ? "Pause playback" : "Resume playback")
+            .help(playing ? "Pause playback" : "Resume playback")
+
+            Button { skip?(.next) } label: {
+                Image(systemName: "forward.fill")
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Next track")
+            .help("Next track")
+        }
+        .font(.system(size: 17, weight: .semibold))
+        .buttonStyle(.plain)
+        .foregroundStyle(accent)
+        .disabled(busy)
     }
 }
