@@ -9,6 +9,27 @@ enum NotchActivity {
     case connection(ConnectionEvent)
 }
 
+enum DesktopPlaybackMode: String, CaseIterable, Identifiable {
+    case off, on, alongsideDot, bothSidesFull
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .on: return "On"
+        case .alongsideDot: return "With the playback dot"
+        case .bothSidesFull: return "When both notch sides are full"
+        }
+    }
+
+    static func saved(in defaults: UserDefaults) -> Self {
+        if let value = defaults.string(forKey: "desktopPlaybackMode"), let mode = Self(rawValue: value) {
+            return mode
+        }
+        return defaults.bool(forKey: "desktopLyricsEnabled") ? .bothSidesFull : .off
+    }
+}
+
 final class NotchState: ObservableObject {
     @Published var theme = NotchTheme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .blue {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") }
@@ -53,10 +74,52 @@ final class NotchState: ObservableObject {
     let reminders = RemindersActivity()
     let timeline = PlaybackTimeline()
     let volume = SystemVolume()
+    @Published var desktopPlaybackMode = DesktopPlaybackMode.saved(in: .standard) {
+        didSet {
+            UserDefaults.standard.set(desktopPlaybackMode.rawValue, forKey: "desktopPlaybackMode")
+            if desktopPlaybackMode == .on { showsPlaybackLyrics = false }
+            desktopPlaybackModeChanged?()
+        }
+    }
+    @Published var desktopPlaybackSize: Double = {
+        let value = UserDefaults.standard.double(forKey: "desktopPlaybackSize")
+        return value.isFinite ? min(1, max(0, value)) : 0
+    }() {
+        didSet {
+            UserDefaults.standard.set(desktopPlaybackSize, forKey: "desktopPlaybackSize")
+            desktopPlaybackSizeChanged?()
+        }
+    }
+    var desktopPlaybackSizeChanged: (() -> Void)?
+    @Published var desktopSnapBehavior = DesktopSnapBehavior(rawValue: UserDefaults.standard.string(forKey: "desktopSnapBehavior") ?? "") ?? .automatic {
+        didSet {
+            UserDefaults.standard.set(desktopSnapBehavior.rawValue, forKey: "desktopSnapBehavior")
+            desktopSnapBehaviorChanged?()
+        }
+    }
+    var desktopSnapBehaviorChanged: (() -> Void)?
+    @Published var desktopPlaybackStacked = false
+    var desktopPlaybackModeChanged: (() -> Void)?
+    var usesDesktopForMusic: Bool { desktopPlaybackMode == .on }
+    var bothMenuSidesOccupied = false
+    var showsDesktopPlayback: Bool {
+        guard playback != nil else { return false }
+        switch desktopPlaybackMode {
+        case .off:
+            return false
+        case .on:
+            return true
+        case .alongsideDot:
+            guard notchIsVisible, showsDetachedDot, case .playback? = detachedActivity else { return false }
+            return true
+        case .bothSidesFull:
+            return bothMenuSidesOccupied
+        }
+    }
     var notchIsVisible = true
 
     func updatePlaybackPolling() {
-        if expanded && notchIsVisible && (!showsPlaybackPill || isMusicPill) {
+        if showsDesktopPlayback || (expanded && notchIsVisible && (!showsPlaybackPill || isMusicPill)) {
             timeline.start()
         } else {
             timeline.stop()
@@ -97,7 +160,7 @@ final class NotchState: ObservableObject {
     }
     @Published var showsPlaybackLyrics = false
     var lyricsVisible: Bool {
-        guard expanded, showsPlaybackLyrics, playback != nil else { return false }
+        guard expanded, showsPlaybackLyrics, playback != nil, !usesDesktopForMusic else { return false }
         return showsPlaybackPill ? isMusicPill && playbackLyricsEnabled : hoverLyricsEnabled && !teamsAudio.isActive
     }
     var panelDepth: CGFloat { 480 + (!showsPlaybackPill && lyricsVisible ? PlaybackLyrics.height + 14 : 0) }
@@ -120,6 +183,7 @@ final class NotchState: ObservableObject {
     @Published var airPods: AirPodsStatus?
     @Published var airPodsMessage = "Checking AirPods…"
     @Published var rightMenuFree = false
+    var rightMenuOccupied = false
     var refreshAirPods: (() -> Void)?
     var airPodsDots: [AirPodsDot] { showsPrintActivity || !showingAirPodsNotice || airPods == nil || expanded || mergesIndicatorsIntoNotch ? [] : AirPodsLayout.dots(leftFree: !crowded, rightFree: rightMenuFree) }
     @Published var battery: BatteryStatus?
@@ -162,7 +226,7 @@ final class NotchState: ObservableObject {
     var detachedActivity: NotchActivity? {
         if teamsAudio.isActive && !crowded { return .teams }
         if let connection { return .connection(connection) }
-        if playback != nil { return .playback }
+        if playback != nil && !usesDesktopForMusic { return .playback }
         if (reminders.dueCount ?? 0) > 0 { return .reminders }
         return showsIdleSystemDot ? .systemStatus : nil
     }
@@ -244,6 +308,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var printTimer: Timer?
     private var readingPrintQueue = false
     private var checkingForUpdates = false
+    private var desktopLyricsWindow: DesktopPlaybackWindow?
+    private let desktopPlacement = DesktopPlaybackPlacement()
+    private var desktopLyricsFrame: NSRect?
     private var settingsWindow: NSWindow?
     private var settingsWindowOrigin: NSPoint?
     private var targetScreen: NSScreen?
@@ -269,7 +336,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let host = OverlayHost(rootView: NotchView(
             state: state,
             reminders: reminders,
-            resizePanel: { [weak self] in self?.refresh() }
+            resizePanel: { [weak self] in self?.refresh() },
+            syncDesktopPlayback: { [weak self] in self?.syncDesktopPlayback() }
         ))
         host.state = state
         panel.contentView = host
@@ -297,10 +365,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         remindersTimer?.tolerance = 1
         Task { await reminders.refresh() }
+        state.desktopPlaybackModeChanged = { [weak self] in self?.syncDesktopPlayback() }
+        state.desktopPlaybackSizeChanged = { [weak self] in self?.resizeDesktopPlayback() }
+        state.desktopSnapBehaviorChanged = { [weak self] in self?.reconcileDesktopPlayback(force: true) }
         bridge = NowPlayingMonitor { [weak self] playback in
             guard let self else { return }
             self.state.playback = playback
             self.state.timeline.update(playback)
+            self.syncDesktopPlayback()
         }
         bridge?.status = { [weak self] message in
             guard let self, self.state.playbackStatus != message else { return }
@@ -517,6 +589,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === desktopLyricsWindow {
+            if !desktopPlacement.isAttached { desktopLyricsFrame = window.frame }
+            desktopLyricsWindow = nil
+            state.desktopPlaybackMode = .off
+            bridge?.setDesktopArtworkEnabled(false)
+            state.updatePlaybackPolling()
+            return
+        }
         guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
         settingsWindowOrigin = window.frame.origin
         settingsWindow = nil
@@ -585,9 +665,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSPasteboard.general.setString(report, forType: .string)
     }
 
+    private func syncDesktopPlayback() {
+        if state.showsDesktopPlayback != (desktopLyricsWindow != nil) {
+            updateDesktopLyrics()
+        }
+    }
+
+    private func updateDesktopLyrics() {
+        guard state.showsDesktopPlayback else {
+            if let window = desktopLyricsWindow {
+                if !desktopPlacement.isAttached { desktopLyricsFrame = window.frame }
+                window.orderOut(nil)
+                desktopLyricsWindow = nil
+                bridge?.setDesktopArtworkEnabled(false)
+            }
+            state.updatePlaybackPolling()
+            return
+        }
+        guard desktopLyricsWindow == nil else { return }
+        let screen = NSScreen.screens.first { screen in
+            desktopLyricsFrame.map { screen.visibleFrame.intersects($0) } ?? false
+        } ?? NSScreen.main
+        guard let screen else { return }
+        let window = DesktopPlaybackWindow(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                           backing: .buffered, defer: false)
+        window.title = "Notch Playback"
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hidesOnDeactivate = false
+        window.hasShadow = false
+        window.dragFinished = { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.desktopPlacement.detach()
+            self.desktopLyricsFrame = window.frame
+            self.reconcileDesktopPlayback(force: true, allowEdgeSnap: self.state.desktopPlaybackSize < 1)
+            if !self.desktopPlacement.isAttached, let screen = window.screen {
+                let size = self.desktopPlaybackFrame(in: screen.visibleFrame).size
+                let frame = NSRect(x: window.frame.minX, y: window.frame.maxY - size.height,
+                                   width: size.width, height: size.height)
+                let fitted = window.constrainFrameRect(frame, to: screen)
+                window.setFrame(fitted, display: true)
+                self.desktopLyricsFrame = fitted
+            }
+        }
+        window.contentView = DesktopLyricsHost(rootView: DesktopLyricsView(state: state))
+        desktopLyricsWindow = window
+        let target = desktopLyricsFrame ?? desktopPlaybackFrame(in: screen.visibleFrame)
+        window.setFrame(window.constrainFrameRect(target, to: screen), display: false)
+        bridge?.setDesktopArtworkEnabled(true)
+        state.updatePlaybackPolling()
+        window.orderFrontRegardless()
+        reconcileDesktopPlayback(force: true)
+    }
+
+    private func reconcileDesktopPlayback(force: Bool = false, allowEdgeSnap: Bool = false) {
+        guard let window = desktopLyricsWindow, !window.isDragging, let screen = window.screen else { return }
+        let preferred = desktopPlaybackFrame(in: screen.visibleFrame)
+        let wasAttached = desktopPlacement.isAttached
+        let frame = desktopPlacement.frame(for: window.frame, preferredSize: preferred.size, screen: screen,
+                                           behavior: state.desktopSnapBehavior,
+                                           force: force, allowEdgeSnap: allowEdgeSnap)
+        if let frame {
+            if frame != window.frame { window.setFrame(frame, display: true) }
+        } else if wasAttached {
+            window.setFrame(window.constrainFrameRect(desktopLyricsFrame ?? preferred, to: screen), display: true)
+        }
+        let stacked = desktopPlacement.isSideAttached
+        if state.desktopPlaybackStacked != stacked { state.desktopPlaybackStacked = stacked }
+    }
+
+    private func resizeDesktopPlayback() {
+        guard let window = desktopLyricsWindow, !window.isDragging,
+              let screen = window.screen ?? NSScreen.main else { return }
+        if state.desktopPlaybackSize == 1 { desktopPlacement.detach() }
+        if !desktopPlacement.isAttached {
+            window.setFrame(desktopPlaybackFrame(in: screen.visibleFrame), display: true)
+            desktopLyricsFrame = window.frame
+        }
+        reconcileDesktopPlayback(force: true)
+    }
+
+    private func desktopPlaybackFrame(in area: NSRect) -> NSRect {
+        let maxWidth = area.width - 16
+        let maxHeight = area.height - 16
+        let compactWidth = min(680, maxWidth)
+        let compactHeight = min(330, maxHeight)
+        let fraction = state.desktopPlaybackSize
+        let width = compactWidth + (maxWidth - compactWidth) * fraction
+        let height = compactHeight + (maxHeight - compactHeight) * fraction
+        return NSRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height)
+    }
+
     @objc func toggleVisible() {
         state.notchIsVisible = !panel.isVisible
         if state.notchIsVisible { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
+        syncDesktopPlayback()
         state.updatePlaybackPolling()
     }
     func applicationWillTerminate(_ notification: Notification) { timer?.invalidate(); printTimer?.invalidate(); remindersTimer?.invalidate(); bridge?.stop(); state.timeline.stop(); state.volume.stop(); systemStatus.stop(); airPodsMonitor.stop(); airPodsNoticeExpiry?.cancel() }
@@ -644,6 +820,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // Run it on the main actor so AppKit cannot reenter views on the worker.
     @MainActor
     private func menuSpaceIsFree(_ rect: CGRect, menus: [MenuEntry], allowsUnverifiedSpace: Bool = false) -> Bool {
+        menuSpaceAvailability(rect, menus: menus, allowsUnverifiedSpace: allowsUnverifiedSpace) == true
+    }
+
+    @MainActor
+    private func menuSpaceAvailability(_ rect: CGRect, menus: [MenuEntry], allowsUnverifiedSpace: Bool = false) -> Bool? {
         dispatchPrecondition(condition: .onQueue(.main))
         // Check menu rectangles first because AX can return our own overlay.
         guard !MenuSpacePolicy.dotOverlapsMenu(menus, dot: rect) else { return false }
@@ -664,7 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard AXUIElementCopyElementAtPosition(system, Float(x), Float(rect.midY), &hit) == .success,
                   var current = hit else {
                 if allowsUnverifiedSpace { continue }
-                return false
+                return nil
             }
             var pid: pid_t = 0
             AXUIElementGetPid(current, &pid)
@@ -693,6 +874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func refresh() {
+        reconcileDesktopPlayback()
         advanceConnection()
         let trusted = AXIsProcessTrusted()
         if state.trusted != trusted { state.trusted = trusted }
@@ -706,6 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             state.menus = []
             state.menuReadSucceeded = false
             state.rightMenuFree = false
+            state.rightMenuOccupied = false
             state.printSide = nil
             state.rendersNotch = !hasPhysicalNotch
         }
@@ -735,6 +918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 state.menus = []
                 state.menuReadSucceeded = false
                 state.rightMenuFree = false
+                state.rightMenuOccupied = false
                 state.printSide = nil
                 state.menuAccessStatus = "Accessibility check: \(state.trusted ? "ON" : "OFF") · reading \(state.appName) menus…"
             }
@@ -768,7 +952,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                         let menuEnd = MenuSpacePolicy.menuEnd(result.entries, screen: screenFrame,
                                                               primaryTop: top + screenFrame.maxY, menuHeight: rowHeight)
                         let verified = self.state.menuReadSucceeded && menuEnd != nil
-                        let rightFree = readable && self.menuSpaceIsFree(rightDot, menus: result.entries)
+                        let rightAvailable = readable ? self.menuSpaceAvailability(rightDot, menus: result.entries) : nil
+                        self.state.rightMenuOccupied = rightAvailable == false
+                        let rightFree = rightAvailable == true
                         if self.state.rightMenuFree != rightFree { self.state.rightMenuFree = rightFree }
                         if !self.state.hasPhysicalNotch {
                             let body = CGRect(x: centerX - width / 2, y: top, width: width, height: rowHeight)
@@ -813,6 +999,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let crowded = MenuSpacePolicy.isCrowded(notchLeft: notchLeft, menuEnd: end,
                                                 trusted: state.trusted || state.menuReadSucceeded, wasCrowded: state.crowded)
         if state.crowded != crowded { state.crowded = crowded }
+        state.bothMenuSidesOccupied = state.menuReadSucceeded && end != nil && crowded && state.rightMenuOccupied
+        syncDesktopPlayback()
         if state.compactWidth != state.notchWidth { state.compactWidth = state.notchWidth }
         let placement: String
         if state.mergesIndicatorsIntoNotch {
@@ -895,12 +1083,42 @@ struct NotchSettingsView: View {
             }
             .disabled(!state.opensPlaybackPillOnDotClick)
             Toggle("Show Lyrics button in playback pill", isOn: $state.playbackLyricsEnabled)
+                .disabled(state.usesDesktopForMusic)
             Toggle("Show Lyrics button in hover panel", isOn: $state.hoverLyricsEnabled)
+                .disabled(state.usesDesktopForMusic)
             Picker("Lyrics playback", selection: $state.lyricsPlaybackMode) {
                 ForEach(LyricsPlaybackMode.allCases) { mode in
                     Text(mode.title).tag(mode)
                 }
             }
+            Picker("Desktop playback", selection: $state.desktopPlaybackMode) {
+                ForEach(DesktopPlaybackMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Picker("Snap behavior", selection: $state.desktopSnapBehavior) {
+                ForEach(DesktopSnapBehavior.allCases) { behavior in
+                    Text(behavior.title).tag(behavior)
+                }
+            }
+            .disabled(state.desktopPlaybackMode == .off)
+            VStack(alignment: .leading, spacing: 4) {
+                Slider(value: $state.desktopPlaybackSize, in: 0...1) {
+                    Text("Desktop player size")
+                }
+                .accessibilityValue(state.desktopPlaybackSize == 1 ? "Full desktop" :
+                                    state.desktopPlaybackSize == 0 ? "Compact" :
+                                    state.desktopPlaybackSize.formatted(.percent.precision(.fractionLength(0))))
+                HStack {
+                    Text("Compact")
+                    Spacer()
+                    Text("Full desktop")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            }
+            .disabled(state.desktopPlaybackMode == .off)
             Toggle("Show Mac battery and audio dot when idle", isOn: $state.showsIdleSystemDot)
             Text("Lyrics uses LRCLIB and shares the track title, artist, and duration when displayed.")
                 .font(.callout)
@@ -946,6 +1164,7 @@ struct NotchView: View {
     @ObservedObject var state: NotchState
     @ObservedObject var reminders: RemindersActivity
     let resizePanel: () -> Void
+    let syncDesktopPlayback: () -> Void
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -998,7 +1217,7 @@ struct NotchView: View {
                             MusicSpectrum(tint: state.accentNSColor, playing: playback.playing, reduceMotion: reduceMotion)
                                 .frame(width: 26, height: 20)
                                 .transaction { $0.animation = nil; $0.disablesAnimations = true }
-                            if state.hoverLyricsEnabled { lyricsButton }
+                            if state.hoverLyricsEnabled && !state.usesDesktopForMusic { lyricsButton }
                             Button(action: closeMenu) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
                                 .buttonStyle(.plain).foregroundStyle(.gray).help("Close music view")
                         }
@@ -1100,6 +1319,7 @@ struct NotchView: View {
             Spacer(minLength: 0)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onChange(of: state.panelDepth) { _, _ in resizePanel() }
+        .onChange(of: state.showsDesktopPlayback) { _, _ in syncDesktopPlayback() }
         .overlay(alignment: .top) {
             if state.showsPrintActivity, let activity = state.printActivity, let side = state.printSide {
                 let rect = side.frame(centerX: 0, rowTop: 0, notchWidth: state.notchWidth, rowHeight: state.notchHeight)
@@ -1306,7 +1526,7 @@ struct NotchView: View {
                     Text(state.playbackStatus).font(.callout)
                     Spacer()
                 }
-                if state.playbackLyricsEnabled, state.playback != nil {
+                if state.playbackLyricsEnabled, state.playback != nil, !state.usesDesktopForMusic {
                     lyricsButton
                 }
                 pillCloseButton
