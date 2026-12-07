@@ -64,3 +64,23 @@ seeking.update(track(false, elapsed: 5, id: "replacement"))
 completions[4](false)
 precondition(seeking.position == 5 && seeking.message.isEmpty)
 print("Passed 8 seek-feedback regression checks")
+
+let polling = PlaybackTimeline()
+clock = reference
+polling.now = { clock }
+polling.update(track(false))
+polling.start()
+polling.seekRequested = { _, _, complete in complete(true) }
+polling.scrub(true)
+polling.position = 90
+polling.scrub(false)
+clock = reference.addingTimeInterval(3)
+RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+precondition(polling.position == 30, "A paused seek must still expire without an adapter update")
+
+polling.update(track())
+clock = reference.addingTimeInterval(4)
+RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+precondition(polling.position == 34, "Playback must restart timeline polling after a pause")
+polling.stop()
+print("Passed paused-seek timeout and playback polling checks")

@@ -17,6 +17,7 @@ struct NowPlayingTrack {
     let elapsed: Double?
     let timestamp: Date
     let rate: Double
+    var album: String? = nil
     var canSeek: Bool { duration.isFinite && duration > 0 && elapsed != nil }
     func position(at now: Date) -> Double {
         guard let elapsed else { return 0 }
@@ -25,7 +26,7 @@ struct NowPlayingTrack {
     }
     func atPosition(_ position: Double, at date: Date = Date()) -> NowPlayingTrack {
         NowPlayingTrack(title: title, artist: artist, artwork: artwork, playing: playing, id: id,
-                        duration: duration, elapsed: position, timestamp: date, rate: rate)
+                        duration: duration, elapsed: position, timestamp: date, rate: rate, album: album)
     }
 
     func reducingArtwork(to pixels: Int) -> NowPlayingTrack? {
@@ -34,7 +35,7 @@ struct NowPlayingTrack {
               let thumbnail = NowPlayingDecoder.squareArtwork(image, maxPixels: pixels) else { return nil }
         return NowPlayingTrack(title: title, artist: artist, artwork: NSImage(cgImage: thumbnail, size: .zero),
                                playing: playing, id: id, duration: duration, elapsed: elapsed,
-                               timestamp: timestamp, rate: rate)
+                               timestamp: timestamp, rate: rate, album: album)
     }
 }
 
@@ -89,7 +90,8 @@ enum NowPlayingDecoder {
         let rate = (payload["playbackRate"] as? Double).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? (playing ? 1 : 0)
         let id = [payload["bundleIdentifier"] as? String ?? "", payload["uniqueIdentifier"] as? String ?? payload["contentItemIdentifier"] as? String ?? "", title, payload["artist"] as? String ?? ""].joined(separator: "|")
         return NowPlayingTrack(title: title, artist: payload["artist"] as? String ?? "Now playing", artwork: image, playing: playing,
-                               id: id, duration: duration, elapsed: elapsed, timestamp: timestamp, rate: rate)
+                               id: id, duration: duration, elapsed: elapsed, timestamp: timestamp, rate: rate,
+                               album: payload["album"] as? String)
     }
 }
 
