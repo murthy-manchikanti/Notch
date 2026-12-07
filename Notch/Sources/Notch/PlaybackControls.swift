@@ -15,16 +15,28 @@ final class PlaybackTimeline: ObservableObject {
     private var pendingSeek: (id: UUID, optimistic: NowPlayingTrack, deadline: Date)?
     var now: () -> Date = Date.init
     private var timer: Timer?
+    private var pollingEnabled = false
     var seekRequested: ((Double, String, @escaping (Bool) -> Void) -> Void)?
 
     func start() {
-        guard timer == nil else { return }
+        guard !pollingEnabled else { return }
+        pollingEnabled = true
         refresh()
+    }
+    private func updateTimer() {
+        let needsUpdates = pendingSeek != nil || (track?.playing == true && canSeek && position < duration)
+        guard pollingEnabled && needsUpdates else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
     func stop() {
+        pollingEnabled = false
         timer?.invalidate()
         timer = nil
         dragging = false
@@ -56,6 +68,7 @@ final class PlaybackTimeline: ObservableObject {
         if let pending = pendingSeek, date >= pending.deadline { pendingSeek = nil }
         let nextPosition = position(at: date)
         if position != nextPosition { position = nextPosition }
+        updateTimer()
     }
 
     func position(at date: Date) -> Double {
@@ -83,6 +96,7 @@ final class PlaybackTimeline: ObservableObject {
             pendingSeek = (requestID, track.atPosition(target, at: date), date.addingTimeInterval(2))
             position = target
             guard let seekRequested else { pendingSeek = nil; refresh(); return }
+            updateTimer()
             seekRequested(target, track.id) { [weak self] success in
                 guard let self, self.pendingSeek?.id == requestID else { return }
                 if !success {

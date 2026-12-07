@@ -1361,7 +1361,7 @@ struct NotchView: View {
                                 .foregroundStyle(event.connected ? .green : .orange)
                         case .playback:
                             if let playback = state.playback {
-                                artwork(playback).frame(width: 12, height: 12).clipShape(Circle())
+                                artwork(playback).frame(width: 12, height: 17).clipShape(Circle())
                             }
                         case .reminders:
                             Image(systemName: "checklist").foregroundStyle(state.accent)
